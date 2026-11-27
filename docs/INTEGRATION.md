@@ -9,7 +9,7 @@ self-sovereign v1 path is unchanged, and no relay code runs when
 | File | Change |
 | --- | --- |
 | `src/services/vaultRelay.js` | **new**: certificate build/sign/parse/verify, delegated-bulletin verification, encrypted relay-bundle export/import helpers |
-| `src/services/vaultSettings.js` | accepts and validates `vault.relay`; unknown relay fields are still rejected |
+| `src/services/vaultSettings.js` | accepts and validates `vault.relay`; a malformed certificate is ignored with a warning so the base paywall stays enabled |
 | `src/services/vaultUnlock.js` | opt-in `allowRelay`/`allowDelegation` verification, relay-authored container replies, newest-valid fallback |
 | `src/stores/vault.js` | reader flow enables relay-aware resolution and verification |
 | `src/pages/subscribe.vue` | grant polling enables relay-aware verification |
