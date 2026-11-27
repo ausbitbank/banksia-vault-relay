@@ -9,7 +9,7 @@ no creator keys.
 - Local multi-stage image built from this commit:
   `banksia-vault-relay:0.1.0`
 - Image manifest digest:
-  `sha256:2b0efdbb521f8f64fdf53d2fbae93c5afc2601e25d192ba5f916ac6cb13c76bb`
+  `sha256:586350fb3ba1f1e10a108e594c8314b3d27cdf28d079ad9b028fe4e92277cc06`
 - Runtime: Node 24.15.0 bookworm-slim, non-root UID/GID 10001, read-only root
   filesystem, all caps dropped.
 
