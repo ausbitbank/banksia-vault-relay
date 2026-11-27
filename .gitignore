@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+secrets.env
+relay-bundle*.json
+config.local.json
+npm-debug.log*
+.DS_Store

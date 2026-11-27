@@ -1,0 +1,131 @@
+# Operations guide
+
+## First run
+
+```bash
+# On the creator's machine: export the relay bundle from the Vault dashboard.
+# On the relay host:
+npm ci
+npm run build
+node dist/cli.js init \
+  --blog alice \
+  --product alice/membership \
+  --relay-account alice-relay \
+  --bundle ./relay-bundle.json
+node dist/cli.js doctor
+node dist/cli.js run --dry-run    # optional: one no-write sample cycle
+node dist/cli.js run
+```
+
+`init` writes:
+
+- `relay.config.json` (non-secret, mode 0600)
+- `data/relay-bundle.json` (encrypted, mode 0600)
+- `data/secrets.env` (posting WIF, bundle passphrase, admin token; mode 0600)
+
+Never commit these files. The WIF is the relay account's **posting** key only.
+
+## Docker
+
+```bash
+node dist/cli.js init ...             # produces relay.config.json and data/
+docker compose build
+docker compose up -d
+docker compose exec relay node dist/cli.js status
+curl -fsS http://127.0.0.1:8787/health
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" http://127.0.0.1:8787/status
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" http://127.0.0.1:8787/metrics
+```
+
+The container runs as UID/GID 10001, read-only root filesystem, all caps
+dropped, `no-new-privileges`, and only `/app/data` plus `/tmp` writable.
+
+Set `admin.host` to `0.0.0.0` in the config for Docker (compose still publishes
+only `127.0.0.1:8787`). Ensure the data volume is owned by UID 10001:
+
+```bash
+sudo chown -R 10001:10001 data
+chmod 644 relay.config.json
+```
+
+Secrets are passed with `env_file`; the mounted `data/secrets.env` can remain
+0600 on the host even when the container UID cannot read it, as long as the env
+variables are present. The encrypted bundle itself must be readable by UID
+10001 (0600 after `chown`).
+
+## Admin surface
+
+| Route | Auth | Purpose |
+| --- | --- | --- |
+| `GET /health` | none | liveness, certificate validity, last block |
+| `GET /status` | bearer token | last block, last payment, last bulletin, pending/queued, errors, RC, certificate expiry |
+| `GET /metrics` | bearer token | Prometheus text |
+
+Binds to `127.0.0.1` by default. There are no write endpoints. CORS is absent.
+
+## Polling and confirmations
+
+`hive.pollIntervalMs` controls the cycle interval (default 30 s).
+`hive.confirmations` (default 20) is the minimum block depth before a payment can
+be granted; the relay also checks the node's last irreversible block. If a node
+no longer retains an old transaction, the relay accepts a payment only after a
+conservative age fallback of at least 10 minutes (longer for high confirmation
+settings).
+
+History is filtered to `transfer`, `recurrent_transfer`,
+`fill_recurrent_transfer` and `failed_recurrent_transfer`, paginated backwards,
+and capped by `hive.historyPages` × `hive.historyLimit`. A page-cap stop keeps
+the cursor just above the oldest fetched row so the next cycle continues.
+
+## Outbox and crash recovery
+
+1. Verified payment → `grants` row (`pending`) in SQLite. `txid` is the primary
+   key; a replay is ignored.
+2. Signed bulletin → `bulletins` row + `outbox` rows in one transaction, grants
+   move to `queued`.
+3. Broadcast manifest and parts. Before each broadcast the relay checks whether
+   the deterministic comment already exists; a crash between DB commit and
+   broadcast is retried with the same permlink. Grants become `granted` only
+   after every outbox row is done.
+4. On startup the relay reconciles the unfinished bulletin before polling again.
+
+## Certificate checks
+
+Every cycle and before every issuance the relay reads the creator account,
+validates the certificate signature/time/scope/hash, and confirms the relay
+account still controls the named posting key. Revocation or expiry stops new
+grants immediately. Existing bulletins remain on chain but readers hide them.
+
+## Status JSON
+
+`relay status` prints the same object as `GET /status`. Useful fields:
+
+- `certificate.valid`, `certificate.reason`, `certificate.notAfter`
+- `lastBlock`, `lastPaymentAt`, `lastBulletin`
+- `pendingGrants`, `queuedGrants`, `grantedGrants`, `pendingOutbox`
+- `errors`, `lastError`, `relayRc`
+- `dryRun`, `startedAt`, `lastPollAt`
+
+## Graceful shutdown
+
+`SIGINT`/`SIGTERM` stop the loop, close the admin server and SQLite, and clear the
+in-memory bundle reference. A broadcast already in flight is reconciled on the
+next start.
+
+## Upgrades
+
+1. Stop the container.
+2. Back up `data/relay.sqlite` (use SQLite `.backup` or copy the DB with WAL).
+3. Build the new image and run `doctor`.
+4. Start. Old outbox rows are retried idempotently.
+
+## Incident checklist
+
+- **Certificate leak/abuse:** revoke by rewriting `blog.vault` without `relay`,
+  rotate the relay posting key, then issue a new certificate.
+- **Relay host compromise:** revoke, rotate the relay key, export a fresh relay
+  bundle with a new passphrase/ring key, and assume the held keyring leaked.
+- **RC exhaustion:** fund the relay account with RC or reduce the poll/part
+  frequency; status exposes RC when the node supports `rc_api`.
+- **Stale pointer:** expected. Readers fall back to container replies; the relay
+  never writes creator metadata.

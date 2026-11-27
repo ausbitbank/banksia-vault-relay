@@ -1,0 +1,370 @@
+// Durable SQLite state.
+//
+// Node's built-in `node:sqlite` is used instead of a native addon: there is no
+// node-gyp/prebuild step in the Docker image, the same database file works on
+// Node 22/24, and the repository layer keeps SQL out of the relay logic.
+// WAL, busy timeout and synchronous=NORMAL are set per connection.
+
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export type GrantState = 'pending' | 'queued' | 'granted' | 'failed';
+export type BulletinState = 'signed' | 'publishing' | 'published' | 'failed';
+export type OutboxState = 'pending' | 'done' | 'failed';
+
+export interface GrantRow {
+  txid: string;
+  blog: string;
+  reader_key: string;
+  sub: string;
+  period: string;
+  seq: number | null;
+  state: GrantState;
+  expires: string;
+  payment_json: string;
+  bulletin_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BulletinRow {
+  id: number;
+  blog: string;
+  period: string;
+  seq: number;
+  state: BulletinState;
+  manifest_json: string;
+  parts_json: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
+  published_at: string | null;
+}
+
+export interface OutboxRow {
+  id: number;
+  bulletin_id: number;
+  kind: 'manifest' | 'part';
+  permlink: string;
+  body_json: string;
+  state: OutboxState;
+  attempts: number;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReaderRow {
+  reader_key: string;
+  expires: string;
+}
+
+export interface NewGrant {
+  txid: string;
+  blog: string;
+  readerKey: string;
+  sub: string;
+  period: string;
+  expires: string;
+  payment: unknown;
+}
+
+export interface NewBulletin {
+  blog: string;
+  period: string;
+  seq: number;
+  manifest: unknown;
+  parts: Array<{ permlink: string; hash: string; entries: number; part: unknown }>;
+  ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }>;
+}
+
+export class RelayDatabase {
+  readonly db: DatabaseSync;
+
+  constructor (path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS grants (
+        txid TEXT PRIMARY KEY,
+        blog TEXT NOT NULL,
+        reader_key TEXT NOT NULL,
+        sub TEXT NOT NULL,
+        period TEXT NOT NULL,
+        seq INTEGER,
+        state TEXT NOT NULL CHECK (state IN ('pending','queued','granted','failed')),
+        expires TEXT NOT NULL,
+        payment_json TEXT NOT NULL,
+        bulletin_id INTEGER,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_grants_blog_reader ON grants(blog, reader_key);
+      CREATE INDEX IF NOT EXISTS idx_grants_period_seq ON grants(period, seq);
+      CREATE INDEX IF NOT EXISTS idx_grants_state_created ON grants(state, created_at);
+      CREATE TABLE IF NOT EXISTS bulletins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        blog TEXT NOT NULL,
+        period TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('signed','publishing','published','failed')),
+        manifest_json TEXT NOT NULL,
+        parts_json TEXT NOT NULL,
+        error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        published_at TEXT,
+        UNIQUE (blog, period, seq)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bulletins_state ON bulletins(state, id);
+      CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        bulletin_id INTEGER NOT NULL REFERENCES bulletins(id),
+        kind TEXT NOT NULL CHECK (kind IN ('manifest','part')),
+        permlink TEXT NOT NULL,
+        body_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','done','failed')),
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (bulletin_id, permlink)
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state, id);
+      CREATE TABLE IF NOT EXISTS certificates (
+        blog TEXT PRIMARY KEY,
+        cert_json TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        checked_at TEXT NOT NULL,
+        valid INTEGER NOT NULL,
+        reason TEXT NOT NULL DEFAULT ''
+      );
+    `);
+  }
+
+  close (): void {
+    this.db.close();
+  }
+
+  private transaction<T> (fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw error;
+    }
+  }
+
+  getMeta (key: string): string | null {
+    const row = this.db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value?: string } | undefined;
+    return row?.value ?? null;
+  }
+
+  setMeta (key: string, value: string): void {
+    this.db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, value);
+  }
+
+  /** Returns false for a replay. The txid primary key is the replay guard. */
+  insertGrant (grant: NewGrant, now = new Date()): boolean {
+    const stamp = now.toISOString();
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO grants
+        (txid, blog, reader_key, sub, period, seq, state, expires, payment_json, bulletin_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, ?, ?)
+    `).run(
+      grant.txid,
+      grant.blog,
+      grant.readerKey,
+      grant.sub,
+      grant.period,
+      grant.expires,
+      JSON.stringify(grant.payment),
+      stamp,
+      stamp
+    ) as { changes: number };
+    return Number(result.changes) > 0;
+  }
+
+  knownTxids (blog: string): Set<string> {
+    const rows = this.db.prepare('SELECT txid FROM grants WHERE blog = ?').all(blog) as Array<{ txid: string }>;
+    return new Set(rows.map(row => row.txid));
+  }
+
+  pendingGrants (blog: string): GrantRow[] {
+    return this.db.prepare("SELECT * FROM grants WHERE blog = ? AND state = 'pending' ORDER BY created_at, txid")
+      .all(blog) as unknown as GrantRow[];
+  }
+
+  /** One row per reader key, newest (latest expiry) wins. */
+  activeReaders (blog: string, nowIso: string): ReaderRow[] {
+    return this.db.prepare(`
+      SELECT reader_key, MAX(expires) AS expires
+      FROM grants
+      WHERE blog = ? AND state IN ('pending','queued','granted') AND expires > ?
+      GROUP BY reader_key
+      ORDER BY reader_key
+    `).all(blog, nowIso) as unknown as ReaderRow[];
+  }
+
+  maxSeq (blog: string, period: string): number {
+    const row = this.db.prepare('SELECT MAX(seq) AS seq FROM bulletins WHERE blog = ? AND period = ?')
+      .get(blog, period) as { seq?: number | null } | undefined;
+    return Number(row?.seq || 0);
+  }
+
+  unfinishedBulletin (blog: string): BulletinRow | null {
+    const row = this.db.prepare("SELECT * FROM bulletins WHERE blog = ? AND state IN ('signed','publishing') ORDER BY id LIMIT 1")
+      .get(blog) as unknown as BulletinRow | undefined;
+    return row ?? null;
+  }
+
+  /**
+   * Persist a signed bulletin and its outbox atomically, then queue the pending
+   * grants. If this throws, no chain write happens.
+   */
+  createBulletin (input: NewBulletin, now = new Date()): number {
+    const stamp = now.toISOString();
+    return this.transaction(() => {
+      const result = this.db.prepare(`
+        INSERT INTO bulletins (blog, period, seq, state, manifest_json, parts_json, error, created_at, updated_at, published_at)
+        VALUES (?, ?, ?, 'signed', ?, ?, '', ?, ?, NULL)
+      `).run(
+        input.blog,
+        input.period,
+        input.seq,
+        JSON.stringify(input.manifest),
+        JSON.stringify(input.parts),
+        stamp,
+        stamp
+      ) as { lastInsertRowid: number | bigint };
+      const bulletinId = Number(result.lastInsertRowid);
+      for (const op of input.ops) {
+        this.db.prepare(`
+          INSERT INTO outbox (bulletin_id, kind, permlink, body_json, state, attempts, last_error, created_at, updated_at)
+          VALUES (?, ?, ?, ?, 'pending', 0, '', ?, ?)
+        `).run(bulletinId, op.kind, op.permlink, JSON.stringify(op.body), stamp, stamp);
+      }
+      this.db.prepare(`
+        UPDATE grants SET state = 'queued', bulletin_id = ?, seq = ?, updated_at = ?
+        WHERE blog = ? AND period = ? AND state = 'pending'
+      `).run(bulletinId, input.seq, stamp, input.blog, input.period);
+      return bulletinId;
+    });
+  }
+
+  outboxForBulletin (bulletinId: number): OutboxRow[] {
+    return this.db.prepare('SELECT * FROM outbox WHERE bulletin_id = ? ORDER BY id')
+      .all(bulletinId) as unknown as OutboxRow[];
+  }
+
+  pendingOutbox (bulletinId: number): OutboxRow[] {
+    return this.db.prepare("SELECT * FROM outbox WHERE bulletin_id = ? AND state = 'pending' ORDER BY id")
+      .all(bulletinId) as unknown as OutboxRow[];
+  }
+
+  markBulletinPublishing (bulletinId: number, now = new Date()): void {
+    this.db.prepare("UPDATE bulletins SET state = 'publishing', updated_at = ? WHERE id = ? AND state = 'signed'")
+      .run(now.toISOString(), bulletinId);
+  }
+
+  markOutboxDone (id: number, now = new Date()): void {
+    this.db.prepare("UPDATE outbox SET state = 'done', attempts = attempts + 1, last_error = '', updated_at = ? WHERE id = ?")
+      .run(now.toISOString(), id);
+  }
+
+  markOutboxFailed (id: number, error: string, now = new Date()): void {
+    this.db.prepare("UPDATE outbox SET state = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?")
+      .run(String(error).slice(0, 500), now.toISOString(), id);
+  }
+
+  resetOutboxRetry (id: number, error: string, now = new Date()): void {
+    this.db.prepare("UPDATE outbox SET attempts = attempts + 1, last_error = ?, updated_at = ? WHERE id = ?")
+      .run(String(error).slice(0, 500), now.toISOString(), id);
+  }
+
+  markBulletinPublished (bulletinId: number, now = new Date()): void {
+    const stamp = now.toISOString();
+    this.transaction(() => {
+      this.db.prepare("UPDATE bulletins SET state = 'published', published_at = ?, updated_at = ? WHERE id = ?")
+        .run(stamp, stamp, bulletinId);
+      this.db.prepare("UPDATE grants SET state = 'granted', updated_at = ? WHERE bulletin_id = ? AND state = 'queued'")
+        .run(stamp, bulletinId);
+    });
+  }
+
+  markBulletinFailed (bulletinId: number, error: string, now = new Date()): void {
+    this.db.prepare("UPDATE bulletins SET state = 'failed', error = ?, updated_at = ? WHERE id = ?")
+      .run(String(error).slice(0, 1_000), now.toISOString(), bulletinId);
+  }
+
+  getBulletin (id: number): BulletinRow | null {
+    return (this.db.prepare('SELECT * FROM bulletins WHERE id = ?').get(id) as unknown as BulletinRow | undefined) ?? null;
+  }
+
+  getCertificate (blog: string): { cert: unknown; hash: string; checkedAt: string; valid: boolean; reason: string } | null {
+    const row = this.db.prepare('SELECT cert_json, hash, checked_at, valid, reason FROM certificates WHERE blog = ?')
+      .get(blog) as { cert_json?: string; hash?: string; checked_at?: string; valid?: number; reason?: string } | undefined;
+    if (!row) return null;
+    let cert: unknown = null;
+    try { cert = JSON.parse(row.cert_json || 'null'); } catch { cert = null; }
+    return {
+      cert,
+      hash: row.hash || '',
+      checkedAt: row.checked_at || '',
+      valid: Boolean(row.valid),
+      reason: row.reason || ''
+    };
+  }
+
+  cacheCertificate (blog: string, cert: unknown, hash: string, valid: boolean, reason: string, now = new Date()): void {
+    this.db.prepare(`
+      INSERT INTO certificates (blog, cert_json, hash, checked_at, valid, reason)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(blog) DO UPDATE SET cert_json = excluded.cert_json, hash = excluded.hash,
+        checked_at = excluded.checked_at, valid = excluded.valid, reason = excluded.reason
+    `).run(blog, JSON.stringify(cert), hash, now.toISOString(), valid ? 1 : 0, reason);
+  }
+
+  statusCounts (blog: string): {
+    pendingGrants: number;
+    queuedGrants: number;
+    grantedGrants: number;
+    pendingOutbox: number;
+    lastBulletin: BulletinRow | null;
+  } {
+    const count = (sql: string): number => {
+      const row = this.db.prepare(sql).get(blog) as { n?: number } | undefined;
+      return Number(row?.n || 0);
+    };
+    const lastBulletin = this.db.prepare('SELECT * FROM bulletins WHERE blog = ? ORDER BY id DESC LIMIT 1')
+      .get(blog) as unknown as BulletinRow | undefined;
+    return {
+      pendingGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'pending'"),
+      queuedGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'queued'"),
+      grantedGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'granted'"),
+      pendingOutbox: count(`
+        SELECT COUNT(*) AS n FROM outbox o JOIN bulletins b ON b.id = o.bulletin_id
+        WHERE b.blog = ? AND o.state = 'pending'
+      `),
+      lastBulletin: lastBulletin ?? null
+    };
+  }
+
+  replayAllTxids (): Set<string> {
+    const rows = this.db.prepare('SELECT txid FROM grants').all() as Array<{ txid: string }>;
+    return new Set(rows.map(row => row.txid));
+  }
+}

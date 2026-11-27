@@ -1,0 +1,236 @@
+// Configuration and secret loading.
+//
+// Non-secret configuration is JSON. The posting WIF, bundle passphrase and
+// admin token come from the process environment or a 0600 file and are never
+// written to config.json, logs or SQLite.
+
+import { readFileSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { isPlainObject } from './crypto.js';
+import { isHiveAccount, parseProductRef } from './payments.js';
+import { isHivePublicKey } from './signing.js';
+
+export interface HiveNodesConfig {
+  nodes: string[];
+  timeoutMs: number;
+  pollIntervalMs: number;
+  confirmations: number;
+  historyPages: number;
+  historyLimit: number;
+  allowInsecureLocalhost: boolean;
+  chainId: string;
+}
+
+export interface RelayConfig {
+  v: 1;
+  blog: string;
+  product: string;
+  container: string;
+  relayAccount: string;
+  bundleFile: string;
+  dataDir: string;
+  secretFile: string;
+  hive: HiveNodesConfig;
+  bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number };
+  admin: { host: string; port: number; enabled: boolean };
+  dryRun: boolean;
+}
+
+export interface RelaySecrets {
+  postingWif: string;
+  bundlePassphrase: string;
+  adminToken: string;
+}
+
+export const DEFAULT_NODES = [
+  'https://api.hive.blog',
+  'https://api.deathwing.me',
+  'https://api.openhive.network'
+];
+
+const MAINNET_CHAIN_ID = 'beeab0de00000000000000000000000000000000000000000000000000000000';
+const WIF_RE = /^5[HJK][1-9A-HJ-NP-Za-km-z]{49}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
+const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
+const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,255}$/;
+
+function positiveInt (value: unknown, fallback: number, min: number, max: number): number {
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < min || number > max) return fallback;
+  return number;
+}
+
+function boolean (value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback;
+}
+
+function stringValue (value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function validNode (value: unknown, allowInsecureLocalhost: boolean): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.username || url.password) return null;
+    if (url.protocol === 'https:') return url.toString().replace(/\/$/, '');
+    if (url.protocol === 'http:' && allowInsecureLocalhost &&
+      (url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname === '[::1]')) {
+      return url.toString().replace(/\/$/, '');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Validate and normalize a config object. Throws with a safe, actionable message. */
+export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayConfig {
+  if (!isPlainObject(raw)) throw new Error('The relay config must be a JSON object.');
+  if (raw.v !== 1) throw new Error('Unsupported relay config version.');
+  const blog = String(raw.blog || '').trim().toLowerCase();
+  if (!HIVE_ACCOUNT_RE.test(blog)) throw new Error('blog must be a valid Hive account.');
+  const relayAccount = String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase();
+  if (!HIVE_ACCOUNT_RE.test(relayAccount)) throw new Error('relayAccount must be a valid Hive account.');
+  if (blog === relayAccount) throw new Error('The relay account must be separate from the creator blog.');
+
+  const product = String(raw.product || '').trim().toLowerCase();
+  const productRef = parseProductRef(product);
+  if (!productRef || productRef.author !== blog) throw new Error('product must be <blog>/<permlink>.');
+  const container = String(raw.container || 'banksia-vault').trim().toLowerCase();
+  if (!PERMLINK_RE.test(container)) throw new Error('container must be a valid permlink.');
+
+  const dataDir = resolve(baseDir, stringValue(raw.dataDir, './data'));
+  const bundleFile = resolve(baseDir, stringValue(raw.bundleFile || raw.bundle_file, './data/relay-bundle.json'));
+  const secretFile = resolve(baseDir, stringValue(raw.secretFile || raw.secret_file, './data/secrets.env'));
+
+  const hiveRaw = isPlainObject(raw.hive) ? raw.hive : {};
+  const allowInsecureLocalhost = boolean(hiveRaw.allowInsecureLocalhost, false);
+  const nodeList = Array.isArray(hiveRaw.nodes) ? hiveRaw.nodes : DEFAULT_NODES;
+  const nodes = [...new Set(nodeList.map(node => validNode(node, allowInsecureLocalhost)).filter((node): node is string => Boolean(node)))];
+  if (!nodes.length) throw new Error('At least one https Hive RPC node is required.');
+
+  const adminRaw = isPlainObject(raw.admin) ? raw.admin : {};
+  const bulletinRaw = isPlainObject(raw.bulletin) ? raw.bulletin : {};
+  const host = stringValue(adminRaw.host, '127.0.0.1');
+  if (host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') {
+    // Binding beyond loopback is deliberately an explicit, conspicuous choice.
+    if (!/^[a-zA-Z0-9.:[\]-]+$/.test(host)) throw new Error('admin.host is invalid.');
+  }
+
+  return {
+    v: 1,
+    blog,
+    product: `${productRef.author}/${productRef.permlink}`,
+    container,
+    relayAccount,
+    bundleFile,
+    dataDir,
+    secretFile,
+    hive: {
+      nodes,
+      timeoutMs: positiveInt(hiveRaw.timeoutMs, 10_000, 1_000, 120_000),
+      pollIntervalMs: positiveInt(hiveRaw.pollIntervalMs, 30_000, 5_000, 3_600_000),
+      confirmations: positiveInt(hiveRaw.confirmations, 20, 1, 10_000),
+      historyPages: positiveInt(hiveRaw.historyPages, 10, 1, 50),
+      historyLimit: positiveInt(hiveRaw.historyLimit, 1_000, 1, 1_000),
+      allowInsecureLocalhost,
+      chainId: stringValue(hiveRaw.chainId, MAINNET_CHAIN_ID)
+    },
+    bulletin: {
+      maxEntries: positiveInt(bulletinRaw.maxEntries, 300, 1, 300),
+      maxBytes: positiveInt(bulletinRaw.maxBytes, 60_000, 1_000, 100_000),
+      certificateCheckMs: positiveInt(bulletinRaw.certificateCheckMs, 60_000, 10_000, 3_600_000)
+    },
+    admin: {
+      host,
+      port: positiveInt(adminRaw.port, 8787, 1, 65_535),
+      enabled: boolean(adminRaw.enabled, true)
+    },
+    dryRun: boolean(raw.dryRun, false)
+  };
+}
+
+export function loadConfigFile (path: string): RelayConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    throw new Error(`The relay config could not be read: ${(error as Error).message}`);
+  }
+  return normalizeConfig(raw, process.cwd());
+}
+
+export function parseDotEnv (text: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const line of String(text || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const match = trimmed.match(/^([A-Z0-9_]+)=(.*)$/);
+    if (!match) continue;
+    let value = match[2]!.trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    values[match[1]!] = value;
+  }
+  return values;
+}
+
+function readSecretFile (path: string): Record<string, string> {
+  let stats;
+  try {
+    stats = statSync(path);
+  } catch {
+    return {};
+  }
+  if ((stats.mode & 0o077) !== 0) {
+    throw new Error(`The secret file ${path} must be mode 0600 (no group/world access).`);
+  }
+  return parseDotEnv(readFileSync(path, 'utf8'));
+}
+
+export interface LoadSecretsOptions {
+  env?: NodeJS.ProcessEnv;
+  require?: boolean;
+  adminEnabled?: boolean;
+}
+
+/** Load secrets from env first, then the 0600 secret file. */
+export function loadSecrets (config: Pick<RelayConfig, 'secretFile'>, options: LoadSecretsOptions = {}): RelaySecrets {
+  const env = options.env ?? process.env;
+  let fileValues: Record<string, string> = {};
+  try {
+    fileValues = readSecretFile(config.secretFile);
+  } catch (error) {
+    // A container may receive secrets through env_file while the mounted file
+    // is owned by a different host UID. Missing/unreadable files are fine only
+    // when the environment supplies the required values; validation below still
+    // fails closed if anything is missing.
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (options.require && code !== 'EACCES') throw error;
+  }
+  const postingWif = String(env.RELAY_POSTING_WIF || fileValues.RELAY_POSTING_WIF || '').trim();
+  const bundlePassphrase = String(env.RELAY_BUNDLE_PASSPHRASE || fileValues.RELAY_BUNDLE_PASSPHRASE || '');
+  const adminToken = String(env.RELAY_ADMIN_TOKEN || fileValues.RELAY_ADMIN_TOKEN || '').trim();
+  if (options.require) {
+    if (!WIF_RE.test(postingWif)) throw new Error('RELAY_POSTING_WIF is missing or not a WIF.');
+    if (!bundlePassphrase) throw new Error('RELAY_BUNDLE_PASSPHRASE is missing.');
+    if (options.adminEnabled !== false && !TOKEN_RE.test(adminToken)) {
+      throw new Error('RELAY_ADMIN_TOKEN is missing or too short.');
+    }
+  }
+  return { postingWif, bundlePassphrase, adminToken };
+}
+
+export function hasRequiredSecrets (secrets: RelaySecrets, adminEnabled = true): boolean {
+  return WIF_RE.test(secrets.postingWif) &&
+    Boolean(secrets.bundlePassphrase) &&
+    (!adminEnabled || TOKEN_RE.test(secrets.adminToken));
+}
+
+export function validateAdminToken (token: string): boolean {
+  return TOKEN_RE.test(String(token || '').trim());
+}
+
+export { MAINNET_CHAIN_ID, WIF_RE, TOKEN_RE };

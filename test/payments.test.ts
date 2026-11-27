@@ -1,0 +1,96 @@
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  grantExpiry,
+  parseProductPost,
+  verifyPayment,
+  type PaymentPlan
+} from '../src/payments.js';
+import { BLOG, makeReaderKeyPair, paymentRow, productPost } from './helpers.js';
+
+let plan: PaymentPlan;
+let readerKey: string;
+
+beforeEach(async () => {
+  const parsed = parseProductPost(productPost(), { author: BLOG, permlink: 'membership' });
+  if (!parsed.ok) throw new Error(parsed.reason);
+  plan = parsed.plan;
+  readerKey = (await makeReaderKeyPair()).publicKey;
+});
+
+describe('product plan derivation', () => {
+  it('derives amount, recipient, recurrence and plan from the product post', () => {
+    expect(plan).toMatchObject({
+      author: BLOG,
+      product: 'alice/membership',
+      amount: '5.000 HBD',
+      recurrence: 730,
+      executions: 12,
+      container: 'banksia-vault',
+      plan: 'member'
+    });
+  });
+
+  it('rejects inactive, non-HBD, non-subscription and differently-authored products', () => {
+    const inactive = productPost({
+      json_metadata: JSON.stringify({ ...JSON.parse(String(productPost().json_metadata)), status: 2 })
+    });
+    expect(parseProductPost(inactive).ok).toBe(false);
+    const hbd = productPost({
+      json_metadata: JSON.stringify({ ...JSON.parse(String(productPost().json_metadata)), currency: 'HIVE:HIVE' })
+    });
+    expect(parseProductPost(hbd).ok).toBe(false);
+    const foreign = productPost({ author: 'mallory' });
+    expect(parseProductPost(foreign, { author: BLOG, permlink: 'membership' }).ok).toBe(false);
+  });
+});
+
+describe('payment verification', () => {
+  it('accepts a one-time transfer and derives the 31-day expiry', async () => {
+    const result = await verifyPayment(paymentRow({ readerKey }), plan);
+    expect(result.ok).toBe(true);
+    expect(result.readerKey).toBe(readerKey);
+    expect(result.amount).toBe('5.000 HBD');
+    expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + 31 * 86_400_000).toISOString());
+  });
+
+  it('accepts a recurrent fill and derives recurrence + 24h grace', async () => {
+    const result = await verifyPayment(paymentRow({ readerKey, type: 'fill_recurrent_transfer', remaining: 11 }), plan);
+    expect(result.ok).toBe(true);
+    expect(result.remainingExecutions).toBe(11);
+    expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + (730 + 24) * 3_600_000).toISOString());
+  });
+
+  it('rejects wrong recipient, amount, product, memo and duplicate txid', async () => {
+    await expect(verifyPayment(paymentRow({ readerKey, to: 'mallory' }), plan)).resolves.toMatchObject({ code: 'recipient' });
+    await expect(verifyPayment(paymentRow({ readerKey, amount: '4.000 HBD' }), plan)).resolves.toMatchObject({ code: 'amount' });
+    await expect(verifyPayment(paymentRow({ readerKey, product: 'alice/other' }), plan)).resolves.toMatchObject({ code: 'product' });
+    await expect(verifyPayment(paymentRow({ readerKey, txid: 'b'.repeat(40) }), plan, {
+      seenTxids: new Set(['b'.repeat(40)])
+    })).resolves.toMatchObject({ code: 'duplicate' });
+    const badMemo = paymentRow({ readerKey });
+    (badMemo[1] as { op: [string, { memo: string }] }).op[1].memo = '{}';
+    await expect(verifyPayment(badMemo, plan)).resolves.toMatchObject({ code: 'memo' });
+  });
+
+  it('rejects stale one-time payments, future payments and invalid remaining executions', async () => {
+    const old = new Date(Date.now() - 41 * 86_400_000).toISOString();
+    await expect(verifyPayment(paymentRow({ readerKey, timestamp: old }), plan)).resolves.toMatchObject({ code: 'expired' });
+    const future = new Date(Date.now() + 10 * 60_000).toISOString();
+    await expect(verifyPayment(paymentRow({ readerKey, timestamp: future }), plan)).resolves.toMatchObject({ code: 'future' });
+    await expect(verifyPayment(paymentRow({ readerKey, type: 'fill_recurrent_transfer', remaining: -1 }), plan))
+      .resolves.toMatchObject({ code: 'recurrence' });
+  });
+
+  it('rejects an off-curve reader key and an open recurrent transfer', async () => {
+    const fake = 'p256:' + Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 7)]).toString('base64url');
+    await expect(verifyPayment(paymentRow({ readerKey: fake }), plan)).resolves.toMatchObject({ code: 'reader-key' });
+    await expect(verifyPayment(paymentRow({ readerKey, type: 'recurrent_transfer' }), plan))
+      .resolves.toMatchObject({ code: 'not-payment' });
+  });
+
+  it('uses the product post price, never the blog.vault display hint', () => {
+    const parsed = parseProductPost(productPost());
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.plan.amount).toBe('5.000 HBD');
+  });
+});

@@ -1,0 +1,829 @@
+// Relay orchestrator: certificate → product → filtered payments → idempotent
+// outbox → signed delegated bulletin. Every chain write happens after the SQLite
+// transaction that owns it, so a crash is reconciled on the next start.
+
+import { readFileSync } from 'node:fs';
+import {
+  canonicalJson,
+  isPlainObject,
+  readerKeyThumbprint,
+  sha256Hex,
+  wrapRingKey
+} from './crypto.js';
+import {
+  certificateHash,
+  delegationMatchesCertificate,
+  parseRelayCertificate,
+  relayCertificateFromAccount,
+  verifyRelayCertificate,
+  type RelayCertificate
+} from './certificate.js';
+import {
+  bulletinPermlink,
+  buildRelayBulletinBundle,
+  mergeVerifiedParts,
+  verifyRelayBulletin,
+  type BulletinEntry
+} from './bulletin.js';
+import { openRelayBundle, zeroBundlePlaintext, type RelayBundlePlaintext } from './bundle.js';
+import type { RelayConfig, RelaySecrets } from './config.js';
+import type { BulletinRow, RelayDatabase } from './db.js';
+import type { HiveClient, HiveContent } from './hive.js';
+import type { Logger } from './logger.js';
+import {
+  currentPeriod,
+  formatHbd,
+  grantExpiry,
+  historyRecord,
+  isHiveAccount,
+  normalizeAccount,
+  parseProductPost,
+  verifyPayment,
+  type PaymentPlan,
+  type VerifiedPayment
+} from './payments.js';
+import { isHivePublicKey, publicKeyForWif, signPostingPayload, verifyPostingSignature } from './signing.js';
+
+const HISTORY_LOW = 2 ** 2 + 2 ** 49;
+const HISTORY_HIGH = 2 ** 19 + 2 ** 20;
+const PRODUCT_CACHE_MS = 60_000;
+
+export interface RelayClock {
+  now(): number;
+}
+
+export interface RelayDependencies {
+  config: RelayConfig;
+  secrets: RelaySecrets;
+  hive: HiveClient;
+  db: RelayDatabase;
+  logger: Logger;
+  clock?: RelayClock;
+  readFile?: (path: string) => string;
+  sign?: (payload: string, wif: string) => Promise<string>;
+  verify?: (payload: string, signature: string, publicKey: string) => Promise<boolean>;
+}
+
+export interface RelayStatus {
+  ok: boolean;
+  blog: string;
+  relayAccount: string;
+  period: string;
+  relayPublicKey: string;
+  certificate: { valid: boolean; reason: string; hash: string; notAfter: string; checkedAt: string };
+  lastBlock: number;
+  lastPaymentAt: string;
+  lastBulletin: { seq: number; permlink: string; publishedAt: string; state: string } | null;
+  pendingGrants: number;
+  queuedGrants: number;
+  grantedGrants: number;
+  pendingOutbox: number;
+  errors: number;
+  lastError: string;
+  lastErrorAt: string;
+  relayRc: { rc: number | null; maxRc: number | null };
+  dryRun: boolean;
+  startedAt: string;
+  lastPollAt: string;
+}
+
+interface ProductCache {
+  plan: PaymentPlan;
+  post: HiveContent;
+  expires: number;
+}
+
+export class Relay {
+  private config: RelayConfig;
+  private secrets: RelaySecrets;
+  private hive: HiveClient;
+  private db: RelayDatabase;
+  private logger: Logger;
+  private clock: RelayClock;
+  private readFile: (path: string) => string;
+  private sign: (payload: string, wif: string) => Promise<string>;
+  private verify: (payload: string, signature: string, publicKey: string) => Promise<boolean>;
+
+  private bundle: RelayBundlePlaintext | null = null;
+  private certificate: RelayCertificate | null = null;
+  private certificateHashValue = '';
+  private certificateReason = 'not-checked';
+  private certificateCheckedAt = 0;
+  private productCache: ProductCache | null = null;
+  private relayPublicKey = '';
+  private stopped = true;
+  private timer: NodeJS.Timeout | null = null;
+  private stoppingResolve: (() => void) | null = null;
+  private startedAt = '';
+  private lastBlock = 0;
+  private lastIrreversibleBlock = 0;
+  private lastPaymentAt = '';
+  private lastPollAt = '';
+  private errors = 0;
+  private lastError = '';
+  private lastErrorAt = '';
+  private relayRc = { rc: null as number | null, maxRc: null as number | null };
+
+  constructor (deps: RelayDependencies) {
+    this.config = deps.config;
+    this.secrets = deps.secrets;
+    this.hive = deps.hive;
+    this.db = deps.db;
+    this.logger = deps.logger;
+    this.clock = deps.clock ?? { now: () => Date.now() };
+    this.readFile = deps.readFile ?? ((path: string) => readFileSync(path, 'utf8'));
+    this.sign = deps.sign ?? signPostingPayload;
+    this.verify = deps.verify ?? verifyPostingSignature;
+    if (this.secrets.postingWif) this.relayPublicKey = publicKeyForWif(this.secrets.postingWif);
+  }
+
+  /** Decrypt the relay bundle into memory. Called by run/doctor and tests. */
+  async unlockBundle (): Promise<RelayBundlePlaintext> {
+    let text: string;
+    try {
+      text = this.readFile(this.config.bundleFile);
+    } catch {
+      throw new Error(`The relay bundle could not be read at ${this.config.bundleFile}.`);
+    }
+    const opened = await openRelayBundle(text, this.secrets.bundlePassphrase, {
+      blog: this.config.blog,
+      relayAccount: this.config.relayAccount
+    });
+    this.bundle = opened.plaintext;
+    if (opened.plaintext.period !== currentPeriod(this.clock.now())) {
+      this.logger.warn('Relay bundle period is not the current UTC month.', {
+        bundlePeriod: opened.plaintext.period,
+        currentPeriod: currentPeriod(this.clock.now())
+      });
+    }
+    return opened.plaintext;
+  }
+
+  get bundlePeriod (): string {
+    return this.bundle?.period || '';
+  }
+
+  get certificateState (): {
+    valid: boolean;
+    reason: string;
+    hash: string;
+    notAfter: string;
+    checkedAt: string;
+    certificate: RelayCertificate | null;
+  } {
+    return {
+      valid: this.certificateReason === 'ok',
+      reason: this.certificateReason,
+      hash: this.certificateHashValue,
+      notAfter: this.certificate?.notAfter || '',
+      checkedAt: this.certificateCheckedAt ? new Date(this.certificateCheckedAt).toISOString() : '',
+      certificate: this.certificate
+    };
+  }
+
+  /** Fetch and verify the current creator certificate. Fails closed. */
+  async checkCertificate (force = false): Promise<boolean> {
+    const now = this.clock.now();
+    if (!force && this.certificateCheckedAt && now - this.certificateCheckedAt < this.config.bulletin.certificateCheckMs) {
+      return this.certificateReason === 'ok';
+    }
+    this.certificateCheckedAt = now;
+    try {
+      const [creator, relayAccount] = await Promise.all([
+        this.hive.getAccount(this.config.blog),
+        this.hive.getAccount(this.config.relayAccount)
+      ]);
+      if (!creator) {
+        this.setCertificateFailure('creator-missing', null);
+        return false;
+      }
+      if (!relayAccount) {
+        this.setCertificateFailure('relay-account-missing', null);
+        return false;
+      }
+      const cert = relayCertificateFromAccount(creator);
+      if (!cert) {
+        this.setCertificateFailure('no-certificate', null);
+        return false;
+      }
+      const result = await verifyRelayCertificate(cert, {
+        blog: this.config.blog,
+        relayAccount: this.config.relayAccount,
+        relayPublicKey: this.relayPublicKey,
+        creatorAccount: creator,
+        relayAccountObject: relayAccount,
+        now,
+        verify: this.verify
+      });
+      if (!result.ok) {
+        this.setCertificateFailure(result.reason, result.certificate ?? null, result.hash);
+        this.db.cacheCertificate(this.config.blog, cert, result.hash || '', false, result.reason, new Date(now));
+        return false;
+      }
+      this.certificate = result.certificate!;
+      this.certificateHashValue = result.hash!;
+      this.certificateReason = 'ok';
+      this.db.cacheCertificate(this.config.blog, cert, result.hash!, true, '', new Date(now));
+      return true;
+    } catch (error) {
+      this.recordError(error);
+      this.setCertificateFailure('check-failed', null);
+      return false;
+    }
+  }
+
+  private setCertificateFailure (reason: string, cert: RelayCertificate | null, hash = ''): void {
+    const changed = this.certificateReason !== reason;
+    this.certificateReason = reason;
+    this.certificate = cert;
+    this.certificateHashValue = hash;
+    if (changed) this.logger.warn('Relay certificate is not usable; issuance is stopped.', { reason });
+  }
+
+  /** Fetch and parse the chain product, with a short TTL. */
+  async getPlan (force = false): Promise<PaymentPlan> {
+    const now = this.clock.now();
+    if (!force && this.productCache && this.productCache.expires > now) return this.productCache.plan;
+    const [author, permlink] = this.config.product.split('/');
+    const post = await this.hive.getContent(author!, permlink!);
+    const parsed = parseProductPost(post, { author, permlink });
+    if (!parsed.ok) throw new Error(`The chain product is not usable: ${parsed.reason}`);
+    if (parsed.plan.author !== this.config.blog) throw new Error('The product author does not match the blog.');
+    if (parsed.plan.container !== this.config.container) {
+      this.logger.warn('Product container differs from config; using the product value.', {
+        productContainer: parsed.plan.container,
+        configured: this.config.container
+      });
+    }
+    this.productCache = { plan: parsed.plan, post: post!, expires: now + PRODUCT_CACHE_MS };
+    return parsed.plan;
+  }
+
+  private async refreshHead (): Promise<void> {
+    try {
+      const props = await this.hive.getDynamicGlobalProperties();
+      const head = Number(props.head_block_number ?? props.last_irreversible_block_num);
+      const lib = Number(props.last_irreversible_block_num);
+      if (Number.isFinite(head) && head > 0) {
+        this.lastBlock = head;
+        this.db.setMeta('lastBlock', String(head));
+      }
+      if (Number.isFinite(lib) && lib > 0) this.lastIrreversibleBlock = lib;
+    } catch {
+      // Health reports the stale value; polling continues with the stored one.
+    }
+  }
+
+  private async refreshRelayRc (): Promise<void> {
+    try {
+      const rows = await this.hive.findRcAccounts([this.config.relayAccount]);
+      const row = rows[0];
+      if (!row) return;
+      const rc = Number((row.rc_manabar as { current_mana?: unknown } | undefined)?.current_mana ?? row.rc_current_mana ?? NaN);
+      const maxRc = Number((row.rc_manabar as { max_mana?: unknown } | undefined)?.max_mana ?? row.rc_max_mana ?? NaN);
+      this.relayRc = {
+        rc: Number.isFinite(rc) ? rc : null,
+        maxRc: Number.isFinite(maxRc) ? maxRc : null
+      };
+    } catch {
+      // RC is advisory in status; absence is not a stop condition.
+    }
+  }
+
+  private setCursor (value: number): void {
+    this.db.setMeta(`historyCursor:${this.config.blog}`, String(value));
+  }
+
+  private getCursor (): number {
+    const stored = this.db.getMeta(`historyCursor:${this.config.blog}`);
+    if (stored === null) return -1;
+    const raw = Number(stored);
+    return Number.isInteger(raw) && raw >= -1 ? raw : -1;
+  }
+
+  /**
+   * Require the configured confirmation depth and, when the node exposes it,
+   * the irreversible block. Older transactions whose block lookup is no longer
+   * available are accepted only after a conservative age fallback.
+   */
+  private async isConfirmed (txid: string, timestamp: string): Promise<boolean> {
+    if (this.lastBlock > 0) {
+      try {
+        const transaction = await this.hive.getTransaction(txid);
+        const block = Number(transaction?.block_num);
+        if (Number.isFinite(block) && block > 0) {
+          const depth = this.lastBlock - block;
+          if (depth < this.config.hive.confirmations) return false;
+          if (this.lastIrreversibleBlock > 0 && block > this.lastIrreversibleBlock) return false;
+          return true;
+        }
+      } catch {
+        // Fall through to the age fallback; the node may not retain old txids.
+      }
+    }
+    const time = Date.parse(timestamp);
+    if (!Number.isFinite(time)) return false;
+    const minimumAge = Math.max(
+      10 * 60_000,
+      this.config.hive.confirmations * 3_000 + 5 * 60_000
+    );
+    return this.clock.now() - time >= minimumAge;
+  }
+
+  /**
+   * Poll filtered account history. Older pages are only marked consumed when
+   * every new row in them has been examined; a page-cap stop keeps the cursor
+   * just above the oldest fetched row for the next cycle.
+   */
+  async pollPayments (): Promise<{ inserted: number; scanned: number; truncated: boolean }> {
+    const plan = await this.getPlan();
+    const cursor = this.getCursor();
+    let from = -1;
+    let oldestFetched = Number.POSITIVE_INFINITY;
+    let maxIndex = cursor;
+    let scanned = 0;
+    let complete = false;
+    let inserted = 0;
+    let deferredIndex = Number.POSITIVE_INFINITY;
+    const known = this.db.knownTxids(this.config.blog);
+
+    for (let page = 0; page < this.config.hive.historyPages; page++) {
+      const rows = await this.hive.getAccountHistoryFiltered(
+        this.config.blog,
+        from,
+        this.config.hive.historyLimit,
+        HISTORY_LOW,
+        HISTORY_HIGH
+      );
+      if (!rows.length) {
+        complete = true;
+        break;
+      }
+      scanned += rows.length;
+      for (const row of rows) {
+        const index = Array.isArray(row) ? Number(row[0]) : NaN;
+        if (Number.isInteger(index)) {
+          oldestFetched = Math.min(oldestFetched, index);
+          maxIndex = Math.max(maxIndex, index);
+          if (index <= cursor) continue;
+        }
+        const record = historyRecord(row);
+        if (!record) continue;
+        if (record.op[0] !== 'transfer' && record.op[0] !== 'fill_recurrent_transfer') continue;
+        const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
+        if (!payment.ok) {
+          if (payment.code !== 'duplicate' && payment.code !== 'not-payment') {
+            this.logger.debug('Payment rejected.', { code: payment.code, txid: payment.txid });
+          }
+          continue;
+        }
+        if (payment.giftFor) {
+          this.logger.info('Gift payment skipped: gift issuance is not implemented.', { txid: payment.txid });
+          continue;
+        }
+        if (normalizeAccount(payment.from) === this.config.blog) {
+          this.logger.debug('Creator self-payment skipped.', { txid: payment.txid });
+          continue;
+        }
+        if (!(await this.isConfirmed(payment.txid, payment.timestamp))) {
+          const index = Array.isArray(row) ? Number(row[0]) : NaN;
+          if (Number.isInteger(index)) deferredIndex = Math.min(deferredIndex, index);
+          this.logger.debug('Payment is waiting for confirmations.', { txid: payment.txid });
+          continue;
+        }
+        const expires = grantExpiry(payment, plan);
+        if (!expires || Date.parse(expires) <= this.clock.now()) continue;
+        const isNew = this.db.insertGrant({
+          txid: payment.txid,
+          blog: this.config.blog,
+          readerKey: payment.readerKey,
+          sub: payment.sub,
+          period: this.bundle?.period || currentPeriod(this.clock.now()),
+          expires,
+          payment
+        }, new Date(this.clock.now()));
+        if (isNew) {
+          known.add(payment.txid);
+          inserted++;
+          this.lastPaymentAt = new Date(payment.timestamp).toISOString();
+          this.db.setMeta('lastPaymentAt', this.lastPaymentAt);
+          this.logger.info('Verified payment queued.', { txid: payment.txid, type: payment.type, expires });
+        }
+      }
+      if (rows.length < this.config.hive.historyLimit) {
+        complete = true;
+        break;
+      }
+      if (!Number.isFinite(oldestFetched) || oldestFetched <= 0) {
+        complete = true;
+        break;
+      }
+      if (oldestFetched <= cursor + 1) {
+        complete = true;
+        break;
+      }
+      from = oldestFetched - 1;
+    }
+
+    if (Number.isFinite(deferredIndex)) {
+      this.setCursor(Math.max(cursor, deferredIndex - 1));
+    } else if (complete) {
+      this.setCursor(maxIndex);
+    } else if (Number.isFinite(oldestFetched) && oldestFetched > 0) {
+      this.setCursor(oldestFetched - 1);
+    }
+
+    this.lastPollAt = new Date(this.clock.now()).toISOString();
+    this.db.setMeta('lastPollAt', this.lastPollAt);
+    return { inserted, scanned, truncated: !complete };
+  }
+
+  private async nextSeq (period: string): Promise<number> {
+    let onChain = 0;
+    try {
+      const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
+      for (const reply of replies) {
+        const permlink = String(reply?.permlink || '');
+        const match = permlink.match(/^vault-(\d{4}-\d{2})-(\d+)(?:-\d+)?$/);
+        if (match && match[1] === period) onChain = Math.max(onChain, Number(match[2]));
+      }
+    } catch (error) {
+      this.recordError(error);
+      // DB sequencing still works; a duplicate permlink is detected on publish.
+    }
+    return Math.max(this.db.maxSeq(this.config.blog, period), onChain) + 1;
+  }
+
+  private async buildEntries (): Promise<BulletinEntry[]> {
+    if (!this.bundle) throw new Error('The relay bundle is locked.');
+    const readers = this.db.activeReaders(this.config.blog, new Date(this.clock.now()).toISOString());
+    const entries: BulletinEntry[] = [];
+    const seen = new Set<string>();
+    for (const reader of readers) {
+      const rkt = await readerKeyThumbprint(reader.reader_key);
+      if (seen.has(rkt)) continue;
+      seen.add(rkt);
+      const header = {
+        blog: this.config.blog,
+        rkt,
+        period: this.bundle.period,
+        tier: 'member',
+        expires: reader.expires
+      };
+      const wrapped = await wrapRingKey(this.bundle.ringKey, reader.reader_key, header);
+      entries.push({ rkt, ...wrapped, tier: 'member', expires: reader.expires });
+    }
+    return entries;
+  }
+
+  private commentOperation (permlink: string, metadata: Record<string, unknown>, body: string): [string, Record<string, unknown>] {
+    return ['comment', {
+      parent_author: this.config.blog,
+      parent_permlink: this.config.container,
+      author: this.config.relayAccount,
+      permlink,
+      title: '',
+      body,
+      json_metadata: JSON.stringify(metadata)
+    }];
+  }
+
+  /** Build, persist and publish one bulletin when grants are pending. */
+  async issuePending (): Promise<{ issued: boolean; seq?: number; permlink?: string; entries?: number; parts?: number }> {
+    if (!this.bundle) throw new Error('The relay bundle is locked.');
+    if (this.db.unfinishedBulletin(this.config.blog)) return { issued: false };
+    const pending = this.db.pendingGrants(this.config.blog);
+    if (!pending.length) return { issued: false };
+    if (!(await this.checkCertificate(true))) return { issued: false };
+
+    const period = this.bundle.period;
+    const seq = await this.nextSeq(period);
+    const entries = await this.buildEntries();
+    const bundle = await buildRelayBulletinBundle({
+      blog: this.config.blog,
+      period,
+      seq,
+      keyring: this.bundle.keyring,
+      ringKey: this.bundle.ringKey,
+      entries,
+      signer: this.config.relayAccount,
+      certificate: this.certificate!,
+      sign: payload => this.sign(payload, this.secrets.postingWif),
+      maxEntries: this.config.bulletin.maxEntries,
+      maxBytes: this.config.bulletin.maxBytes
+    });
+
+    const base = bulletinPermlink(period, seq);
+    const ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }> = [{
+      kind: 'manifest',
+      permlink: base,
+      body: this.commentOperation(base, {
+        app: 'banksia.io',
+        banksia_vault_bulletin: bundle.bulletin
+      }, 'Vault grant bulletin.')[1]
+    }];
+    for (const part of bundle.parts) {
+      ops.push({
+        kind: 'part',
+        permlink: part.permlink,
+        body: this.commentOperation(part.permlink, {
+          app: 'banksia.io',
+          banksia_vault_bulletin_part: part.part
+        }, 'Vault grant bulletin part.')[1]
+      });
+    }
+
+    const bulletinId = this.db.createBulletin({
+      blog: this.config.blog,
+      period,
+      seq,
+      manifest: bundle.bulletin,
+      parts: bundle.parts,
+      ops
+    }, new Date(this.clock.now()));
+    this.logger.info('Signed delegated bulletin queued.', {
+      seq,
+      permlink: base,
+      entries: entries.length,
+      parts: bundle.parts.length,
+      bulletinId
+    });
+    await this.publishBulletin(bulletinId);
+    return { issued: true, seq, permlink: base, entries: entries.length, parts: bundle.parts.length };
+  }
+
+  private async commentExists (permlink: string): Promise<boolean> {
+    try {
+      const post = await this.hive.getContent(this.config.relayAccount, permlink);
+      return Boolean(post && String(post.author || '').toLowerCase() === this.config.relayAccount &&
+        String(post.permlink || '') === permlink);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Reconcile/publish all outbox rows for one bulletin, idempotently. */
+  async publishBulletin (bulletinId: number): Promise<boolean> {
+    const row = this.db.getBulletin(bulletinId);
+    if (!row) throw new Error('The bulletin row is missing.');
+    if (row.state === 'published') return true;
+    this.db.markBulletinPublishing(bulletinId);
+
+    for (const item of this.db.pendingOutbox(bulletinId)) {
+      try {
+        if (await this.commentExists(item.permlink)) {
+          this.db.markOutboxDone(item.id, new Date(this.clock.now()));
+          this.logger.info('Outbox item already on chain; marked done.', { permlink: item.permlink });
+          continue;
+        }
+        const body = JSON.parse(item.body_json) as Record<string, unknown>;
+        await this.hive.broadcastOperations([['comment', body]], this.secrets.postingWif);
+        this.db.markOutboxDone(item.id, new Date(this.clock.now()));
+        this.logger.info('Bulletin comment broadcast.', { permlink: item.permlink, kind: item.kind });
+      } catch (error) {
+        const message = (error as Error)?.message || 'broadcast failed';
+        if (await this.commentExists(item.permlink)) {
+          this.db.markOutboxDone(item.id, new Date(this.clock.now()));
+          continue;
+        }
+        this.db.resetOutboxRetry(item.id, message, new Date(this.clock.now()));
+        this.recordError(error);
+        this.logger.warn('Bulletin comment broadcast is uncertain; will retry.', { permlink: item.permlink });
+        return false;
+      }
+    }
+
+    if (this.db.pendingOutbox(bulletinId).length === 0) {
+      this.db.markBulletinPublished(bulletinId, new Date(this.clock.now()));
+      this.logger.info('Delegated bulletin published.', {
+        seq: row.seq,
+        permlink: bulletinPermlink(row.period, row.seq)
+      });
+      return true;
+    }
+    return false;
+  }
+
+  /** Reconcile an unfinished bulletin from a previous process. */
+  async reconcile (): Promise<void> {
+    const unfinished = this.db.unfinishedBulletin(this.config.blog);
+    if (!unfinished) return;
+    this.logger.info('Reconciling unfinished bulletin.', { id: unfinished.id, seq: unfinished.seq, state: unfinished.state });
+    await this.publishBulletin(unfinished.id);
+  }
+
+  /** One full cycle. Returns a summary suitable for logs/tests. */
+  async cycle (): Promise<{ payment: Awaited<ReturnType<Relay['pollPayments']>>; issue: Awaited<ReturnType<Relay['issuePending']>> }> {
+    await this.refreshHead();
+    await this.checkCertificate();
+    await this.reconcile();
+    const payment = await this.pollPayments();
+    const issue = await this.issuePending();
+    await this.refreshRelayRc();
+    return { payment, issue };
+  }
+
+  /**
+   * Dry run: read product/history, verify payments and build a sample bulletin
+   * entirely in memory. No DB write, no broadcast.
+   */
+  async dryRunCycle (): Promise<{
+    plan: PaymentPlan;
+    payments: VerifiedPayment[];
+    entries: number;
+    seq: number;
+    permlink: string;
+    parts: number;
+    certificate: string;
+    operations: number;
+  }> {
+    if (!this.bundle) await this.unlockBundle();
+    await this.refreshHead();
+    const plan = await this.getPlan(true);
+    if (!(await this.checkCertificate(true))) throw new Error(`Certificate is not usable: ${this.certificateReason}`);
+    const cursor = this.getCursor();
+    const rows = await this.hive.getAccountHistoryFiltered(
+      this.config.blog, -1, this.config.hive.historyLimit, HISTORY_LOW, HISTORY_HIGH
+    );
+    const known = this.db.knownTxids(this.config.blog);
+    const payments: VerifiedPayment[] = [];
+    const seenReaders = new Map<string, string>();
+    for (const row of rows) {
+      const index = Array.isArray(row) ? Number(row[0]) : NaN;
+      if (Number.isInteger(index) && index <= cursor) continue;
+      const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
+      if (!payment.ok || payment.giftFor) continue;
+      if (!(await this.isConfirmed(payment.txid, payment.timestamp))) continue;
+      const expires = grantExpiry(payment, plan);
+      if (!expires || Date.parse(expires) <= this.clock.now()) continue;
+      known.add(payment.txid);
+      payments.push(payment);
+      const existing = seenReaders.get(payment.readerKey);
+      if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(payment.readerKey, expires);
+    }
+
+    const entries: BulletinEntry[] = [];
+    for (const [readerKey, expires] of seenReaders) {
+      const rkt = await readerKeyThumbprint(readerKey);
+      const header = { blog: this.config.blog, rkt, period: this.bundle!.period, tier: 'member', expires };
+      const wrapped = await wrapRingKey(this.bundle!.ringKey, readerKey, header);
+      entries.push({ rkt, ...wrapped, tier: 'member', expires });
+    }
+    const seq = await this.nextSeq(this.bundle!.period);
+    const bundle = await buildRelayBulletinBundle({
+      blog: this.config.blog,
+      period: this.bundle!.period,
+      seq,
+      keyring: this.bundle!.keyring,
+      ringKey: this.bundle!.ringKey,
+      entries,
+      signer: this.config.relayAccount,
+      certificate: this.certificate!,
+      sign: payload => this.sign(payload, this.secrets.postingWif),
+      maxEntries: this.config.bulletin.maxEntries,
+      maxBytes: this.config.bulletin.maxBytes
+    });
+    return {
+      plan,
+      payments,
+      entries: entries.length,
+      seq,
+      permlink: bulletinPermlink(this.bundle!.period, seq),
+      parts: bundle.parts.length,
+      certificate: this.certificateHashValue,
+      operations: 1 + bundle.parts.length
+    };
+  }
+
+  private recordError (error: unknown): void {
+    this.errors++;
+    this.lastError = this.logger.redact((error as Error)?.message || 'unknown error').slice(0, 500);
+    this.lastErrorAt = new Date(this.clock.now()).toISOString();
+  }
+
+  status (): RelayStatus {
+    const counts = this.db.statusCounts(this.config.blog);
+    const last = counts.lastBulletin as BulletinRow | null;
+    const cached = this.db.getCertificate(this.config.blog);
+    const fallbackCertificate = cached ? {
+      valid: cached.valid,
+      reason: cached.valid ? 'ok' : (cached.reason || 'cached-invalid'),
+      hash: cached.hash,
+      notAfter: this.certificate?.notAfter ||
+        (isPlainObject(cached.cert) ? String(cached.cert.notAfter || '') : ''),
+      checkedAt: cached.checkedAt
+    } : this.certificateState;
+    return {
+      ok: (this.certificateReason === 'ok') || (!this.certificateCheckedAt && Boolean(cached?.valid)),
+      blog: this.config.blog,
+      relayAccount: this.config.relayAccount,
+      period: this.bundle?.period || '',
+      relayPublicKey: this.relayPublicKey,
+      certificate: this.certificateCheckedAt ? this.certificateState : fallbackCertificate,
+      lastBlock: this.lastBlock || Number(this.db.getMeta('lastBlock') || 0),
+      lastPaymentAt: this.lastPaymentAt || this.db.getMeta('lastPaymentAt') || '',
+      lastBulletin: last ? {
+        seq: last.seq,
+        permlink: bulletinPermlink(last.period, last.seq),
+        publishedAt: last.published_at || '',
+        state: last.state
+      } : null,
+      pendingGrants: counts.pendingGrants,
+      queuedGrants: counts.queuedGrants,
+      grantedGrants: counts.grantedGrants,
+      pendingOutbox: counts.pendingOutbox,
+      errors: this.errors,
+      lastError: this.lastError,
+      lastErrorAt: this.lastErrorAt,
+      relayRc: this.relayRc,
+      dryRun: this.config.dryRun,
+      startedAt: this.startedAt,
+      lastPollAt: this.lastPollAt || this.db.getMeta('lastPollAt') || ''
+    };
+  }
+
+  /** Run until stop(); failures back off and never busy-loop. */
+  async run (): Promise<void> {
+    if (!this.bundle) await this.unlockBundle();
+    if (!this.relayPublicKey) this.relayPublicKey = publicKeyForWif(this.secrets.postingWif);
+    this.stopped = false;
+    this.startedAt = new Date(this.clock.now()).toISOString();
+    this.logger.info('Relay starting.', { blog: this.config.blog, relayAccount: this.config.relayAccount, dryRun: this.config.dryRun });
+
+    const wait = (ms: number): Promise<void> => new Promise(resolve => {
+      this.stoppingResolve = resolve;
+      this.timer = setTimeout(resolve, ms);
+    });
+
+    while (!this.stopped) {
+      try {
+        if (this.config.dryRun) {
+          const result = await this.dryRunCycle();
+          this.logger.info('Dry run complete: no chain writes.', {
+            payments: result.payments.length,
+            entries: result.entries,
+            permlink: result.permlink,
+            parts: result.parts,
+            operations: result.operations
+          });
+        } else {
+          const result = await this.cycle();
+          if (result.payment.inserted || result.issue.issued) {
+            this.logger.info('Relay cycle complete.', {
+              inserted: result.payment.inserted,
+              scanned: result.payment.scanned,
+              issued: result.issue.issued,
+              seq: result.issue.seq,
+              permlink: result.issue.permlink
+            });
+          }
+        }
+      } catch (error) {
+        this.recordError(error);
+        this.logger.error('Relay cycle failed; backing off.', { error: (error as Error)?.message || 'unknown' });
+      }
+      if (this.stopped) break;
+      await wait(this.config.hive.pollIntervalMs);
+    }
+  }
+
+  stop (): void {
+    this.stopped = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.stoppingResolve?.();
+    this.stoppingResolve = null;
+  }
+
+  shutdown (): void {
+    this.stop();
+    zeroBundlePlaintext(this.bundle);
+    this.bundle = null;
+    this.certificate = null;
+  }
+}
+
+/** Compare a fetched bulletin with the relay's own signed manifest (test helper). */
+export async function verifyOwnBulletin (
+  row: BulletinRow,
+  config: RelayConfig,
+  certificate: RelayCertificate,
+  relayPublicKey: string,
+  verify = verifyPostingSignature
+): Promise<boolean> {
+  const manifest = JSON.parse(row.manifest_json) as unknown;
+  const result = await verifyRelayBulletin(manifest, {
+    certificate,
+    certHash: await certificateHash(certificate),
+    relayAccount: config.relayAccount,
+    relayPublicKey,
+    verify
+  });
+  if (!result.ok) return false;
+  const parts = JSON.parse(row.parts_json) as Array<{ permlink: string; part: unknown; hash: string }>;
+  const byPermlink = new Map(parts.map(part => [part.permlink, part.part]));
+  const merged = await mergeVerifiedParts(result.bulletin!, async permlink => byPermlink.get(permlink) ?? null);
+  return Boolean(merged);
+}
+
+export { canonicalJson, delegationMatchesCertificate, formatHbd, isHiveAccount, isHivePublicKey, parseRelayCertificate, sha256Hex };

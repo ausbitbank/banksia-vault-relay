@@ -1,0 +1,123 @@
+# Banksia Vault relay
+
+An optional, self-hosted relay for **Banksia Vault** (`banksia.vault@1`). It
+watches verified HBD subscription payments for one creator blog and publishes
+signed delegated grant bulletins while the creator is offline.
+
+- The relay posts from its **own** Hive account with its own posting key.
+- It never receives the creator's posting/active key and never moves funds.
+- The main Banksia app remains fully usable, and unchanged in its
+  self-sovereign path, without a relay.
+- Content-key custody is the trust boundary: a compromised relay can leak
+  content or issue free grants, but cannot post as the creator or move funds.
+
+Spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md). Threat model:
+[`docs/SECURITY.md`](docs/SECURITY.md). Companion main-app changes:
+[`docs/INTEGRATION.md`](docs/INTEGRATION.md).
+
+## Quickstart (under 10 minutes)
+
+Requirements: Node 22.22+ or 24.15+, npm, a dedicated Hive relay account, and a
+creator-exported relay bundle (dashboard → Vault → Relay → Export bundle).
+
+```bash
+git clone https://github.com/ausbitbank/banksia-vault-relay.git
+cd banksia-vault-relay
+npm ci
+npm run build
+
+# Interactive; pass --blog/--product/--relay-account/--bundle to skip prompts.
+node dist/cli.js init
+
+node dist/cli.js doctor
+node dist/cli.js run --dry-run      # one sample cycle: no DB write, no broadcast
+node dist/cli.js run
+```
+
+`init` creates `relay.config.json`, `data/relay-bundle.json` and a 0600
+`data/secrets.env` containing the relay posting WIF, bundle passphrase and admin
+token. Never commit them.
+
+Admin (loopback by default):
+
+```bash
+curl -fsS http://127.0.0.1:8787/health
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" http://127.0.0.1:8787/status
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" http://127.0.0.1:8787/metrics
+```
+
+## Docker
+
+```bash
+docker compose build
+docker compose up -d
+docker compose ps
+docker compose exec relay node dist/cli.js status
+```
+
+The image is multi-stage, runs as non-root UID 10001, uses a read-only root
+filesystem, drops all capabilities, mounts `./data` and expects
+`./relay.config.json` plus `./data/secrets.env`.
+
+For a container, set `admin.host` to `0.0.0.0` in `relay.config.json`; compose
+publishes it only on host loopback (`127.0.0.1:8787`). Make the mounted data
+readable/writable by UID 10001:
+
+```bash
+sudo chown -R 10001:10001 data
+chmod 644 relay.config.json
+```
+
+## CLI
+
+| Command | Purpose |
+| --- | --- |
+| `init` | interactive/flag setup, imports the encrypted bundle, writes 0600 secrets |
+| `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, product, container, no-broadcast sample bulletin |
+| `run` | run the poll/issue loop and admin server; `--dry-run` writes/broadcasts nothing |
+| `status` | print the status JSON from SQLite |
+
+## How it works
+
+1. Decrypt the relay bundle into memory.
+2. Verify the current creator certificate from `blog.vault.relay` (signature,
+   blog, delegate account/key, scope, window, hash, relay posting authority).
+3. Read the HOM product post; derive recipient, HBD amount and recurrence from
+   the chain — never from `blog.vault.price` or a URL.
+4. Poll filtered account history, paginate backwards and wait for the configured
+   confirmation depth / irreversible block.
+5. Verify recipient, amount, product, reader key, `sub`, one-time 40-day window,
+   recurrence and txid uniqueness.
+6. Persist the grant (`txid` primary key) before any chain write.
+7. Build a signed manifest and parts, persist the outbox atomically, then
+   broadcast. A crash is reconciled with the same deterministic permlinks.
+8. Mark grants only after every outbox item is on chain.
+9. Re-check the certificate every 60 s and before every issuance; revocation
+   stops new grants immediately.
+
+## Limits
+
+- One blog per process by default; the state model is keyed by blog.
+- Text-only Vault; media URLs remain public.
+- No hosting, payment custody, platform balance, relay hot wallet or creator
+  active key.
+- SQLite is single-process; do not run two instances on one database file.
+- Readers must use a Banksia build with the companion relay-aware change.
+
+## Test
+
+```bash
+npm test
+npm run typecheck
+```
+
+The suite covers v1 crypto vectors, payment verification, certificate
+validation/expiry/scope/revocation, bulletin signatures, multi-part hashes,
+idempotency/replay, crash reconciliation, dry-run, config/secrets and a
+mocked-Hive end-to-end path. A live smoke requires an operator-approved test
+blog and a small real payment.
+
+## License
+
+Public domain (Unlicense).

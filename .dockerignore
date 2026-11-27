@@ -1,0 +1,13 @@
+node_modules
+dist
+.git
+.github
+test
+coverage
+data
+*.sqlite*
+.env
+.env.*
+secrets.env
+relay-bundle*.json
+config.local.json

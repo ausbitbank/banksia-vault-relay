@@ -1,0 +1,181 @@
+// `relay doctor`: fail-fast operational checks before a live run.
+
+import { readFileSync } from 'node:fs';
+import type { RelayConfig, RelaySecrets } from './config.js';
+import { openRelayBundle } from './bundle.js';
+import type { RelayDatabase } from './db.js';
+import type { HiveClient } from './hive.js';
+import type { Logger } from './logger.js';
+import { normalizeAccount, parseProductPost } from './payments.js';
+import { Relay } from './relay.js';
+import { postingKeysFromAccount, publicKeyForWif } from './signing.js';
+
+export interface DoctorCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+  warning?: boolean;
+}
+
+export interface DoctorResult {
+  ok: boolean;
+  checks: DoctorCheck[];
+}
+
+export interface DoctorOptions {
+  config: RelayConfig;
+  secrets: RelaySecrets;
+  hive: HiveClient;
+  db: RelayDatabase;
+  logger: Logger;
+  relay?: Relay;
+}
+
+function safeDetail (error: unknown): string {
+  return String((error as Error)?.message || 'unknown error').slice(0, 300);
+}
+
+export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> {
+  const checks: DoctorCheck[] = [];
+  const add = (name: string, ok: boolean, detail: string, warning = false): void => {
+    checks.push({ name, ok, detail, warning });
+  };
+
+  let creator: Awaited<ReturnType<HiveClient['getAccount']>> = null;
+  let relayAccount: Awaited<ReturnType<HiveClient['getAccount']>> = null;
+  let head = 0;
+
+  try {
+    const props = await options.hive.getDynamicGlobalProperties();
+    head = Number(props.head_block_number ?? props.last_irreversible_block_num ?? 0);
+    add('hive-connectivity', head > 0, head > 0 ? `head block ${head}` : 'no head block returned');
+  } catch (error) {
+    add('hive-connectivity', false, safeDetail(error));
+  }
+
+  try {
+    const chainConfig = await options.hive.getConfig();
+    const reported = String(chainConfig.HIVE_CHAIN_ID || chainConfig.CHAIN_ID || chainConfig.chain_id || '');
+    if (reported) {
+      const ok = reported.toLowerCase() === options.config.hive.chainId.toLowerCase();
+      add('hive-chain-id', ok, ok ? 'chain id matches config' : 'chain id does not match config');
+    } else {
+      add('hive-chain-id', true, 'node does not expose a chain id; configured chain id used for signing', true);
+    }
+  } catch (error) {
+    add('hive-chain-id', true, 'chain id check unavailable: ' + safeDetail(error), true);
+  }
+
+  try {
+    creator = await options.hive.getAccount(options.config.blog);
+    add('creator-account', Boolean(creator), creator ? `@${options.config.blog} exists` : 'creator account not found');
+  } catch (error) {
+    add('creator-account', false, safeDetail(error));
+  }
+
+  try {
+    relayAccount = await options.hive.getAccount(options.config.relayAccount);
+    add('relay-account', Boolean(relayAccount), relayAccount ? `@${options.config.relayAccount} exists` : 'relay account not found');
+  } catch (error) {
+    add('relay-account', false, safeDetail(error));
+  }
+
+  try {
+    const derived = publicKeyForWif(options.secrets.postingWif);
+    const keys = postingKeysFromAccount(relayAccount);
+    const ok = keys.includes(derived);
+    add('relay-posting-key', ok, ok ? 'posting WIF matches relay authority' : 'posting WIF is not in the relay posting authority');
+  } catch (error) {
+    add('relay-posting-key', false, safeDetail(error));
+  }
+
+  try {
+    const rcRows = await options.hive.findRcAccounts([options.config.relayAccount]);
+    const row = rcRows[0];
+    if (!row) {
+      add('relay-rc', true, 'RC endpoint returned no row; RC is advisory', true);
+    } else {
+      const mana = row.rc_manabar as { current_mana?: unknown; max_mana?: unknown } | undefined;
+      const current = Number(mana?.current_mana ?? row.rc_current_mana ?? 0);
+      const max = Number(mana?.max_mana ?? row.rc_max_mana ?? 0);
+      const ok = !max || current > max * 0.02;
+      add('relay-rc', ok, ok ? 'relay account has RC headroom' : 'relay account RC is below 2%');
+    }
+  } catch (error) {
+    add('relay-rc', true, 'RC check unavailable: ' + safeDetail(error), true);
+  }
+
+  const relay = options.relay ?? new Relay({
+    config: options.config,
+    secrets: options.secrets,
+    hive: options.hive,
+    db: options.db,
+    logger: options.logger
+  });
+
+  try {
+    const ok = await relay.checkCertificate(true);
+    const state = relay.certificateState;
+    add('creator-certificate', ok, ok
+      ? `valid until ${state.notAfter} (${state.hash.slice(0, 18)}…)`
+      : `invalid: ${state.reason}`);
+  } catch (error) {
+    add('creator-certificate', false, safeDetail(error));
+  }
+
+  let bundleOk = false;
+  try {
+    const text = readFileSync(options.config.bundleFile, 'utf8');
+    const opened = await openRelayBundle(text, options.secrets.bundlePassphrase, {
+      blog: options.config.blog,
+      relayAccount: options.config.relayAccount
+    });
+    bundleOk = true;
+    const current = new Date().toISOString().slice(0, 7);
+    add('relay-bundle', true, `decrypts for @${opened.bundle.blog}/${opened.bundle.relay_account}, period ${opened.plaintext.period}`);
+    add('bundle-period', opened.plaintext.period === current,
+      opened.plaintext.period === current ? 'bundle period is current' : `bundle period ${opened.plaintext.period} is not ${current}`,
+      opened.plaintext.period !== current);
+  } catch (error) {
+    add('relay-bundle', false, safeDetail(error));
+  }
+
+  let productOk = false;
+  try {
+    const [author, permlink] = options.config.product.split('/');
+    const post = await options.hive.getContent(author!, permlink!);
+    const parsed = parseProductPost(post, { author, permlink });
+    if (!parsed.ok) {
+      add('product-post', false, parsed.reason);
+    } else {
+      productOk = true;
+      add('product-post', true, `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments`);
+    }
+  } catch (error) {
+    add('product-post', false, safeDetail(error));
+  }
+
+  try {
+    const container = await options.hive.getContent(options.config.blog, options.config.container);
+    const exists = Boolean(container && normalizeAccount(container.author) === options.config.blog);
+    add('container', exists, exists ? `container ${options.config.container} is reachable` : 'container post not found');
+  } catch (error) {
+    add('container', false, safeDetail(error));
+  }
+
+  if (bundleOk && productOk) {
+    try {
+      await relay.unlockBundle();
+      const sample = await relay.dryRunCycle();
+      add('dry-run-bulletin', true,
+        `${sample.entries} entries, ${sample.parts} parts, ${sample.operations} operations; nothing broadcast`);
+    } catch (error) {
+      add('dry-run-bulletin', false, safeDetail(error));
+    }
+  } else {
+    add('dry-run-bulletin', false, 'skipped because the bundle or product check failed');
+  }
+
+  const ok = checks.every(check => check.ok || check.warning);
+  return { ok, checks };
+}
