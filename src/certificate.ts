@@ -108,17 +108,20 @@ export function parseRelayCertificate (value: unknown): RelayCertificate | null 
   if (typeof value.notAfter !== 'string' || !Number.isFinite(Date.parse(value.notAfter))) return null;
   if (typeof value.nonce !== 'string' || !NONCE_RE.test(value.nonce)) return null;
   if (typeof value.sig !== 'string' || !value.sig.trim()) return null;
+  // Preserve the signed strings byte-for-byte. Normalising a timestamp (for
+  // example adding .000 to a `Z` timestamp) would invalidate the creator's
+  // signature even though the value is semantically identical.
   return {
     v: 1,
     id: DELEGATION_ID,
-    blog: normalizeHiveAccount(value.blog),
-    delegate_account: normalizeHiveAccount(value.delegate_account),
-    delegate: String(value.delegate).trim(),
+    blog: String(value.blog),
+    delegate_account: String(value.delegate_account),
+    delegate: String(value.delegate),
     scope: [...value.scope] as string[],
-    notBefore: new Date(value.notBefore).toISOString(),
-    notAfter: new Date(value.notAfter).toISOString(),
-    nonce: value.nonce,
-    sig: value.sig
+    notBefore: String(value.notBefore),
+    notAfter: String(value.notAfter),
+    nonce: String(value.nonce),
+    sig: String(value.sig)
   };
 }
 

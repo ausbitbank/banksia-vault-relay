@@ -6,6 +6,7 @@ import {
   verifyRelayCertificate
 } from '../src/certificate.js';
 import { signPostingPayload } from '../src/signing.js';
+import type { RelayCertificate } from '../src/certificate.js';
 import { accountWithMetadata, BLOG, makeCertificate, RELAY } from './helpers.js';
 
 describe('relay delegation certificate', () => {
@@ -114,6 +115,28 @@ describe('relay delegation certificate', () => {
     expect(await certificateHash(fixture.cert)).toBe(fixture.certHash);
     expect(delegationSigningPayload(fixture.cert)).toBe('banksia.vault.delegation.v1|' +
       (await import('../src/crypto.js')).canonicalJson(withoutSig));
+  });
+
+  it('preserves second-precision Z timestamps in the signed payload', async () => {
+    const fixture = await makeCertificate();
+    const now = Date.now();
+    const unsigned = {
+      ...fixture.cert,
+      notBefore: new Date(now - 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      notAfter: new Date(now + 90 * 86_400_000).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    } as RelayCertificate;
+    delete unsigned.sig;
+    const signed = { ...unsigned, sig: await signPostingPayload(delegationSigningPayload(unsigned), fixture.creatorWif) };
+    const creator = accountWithMetadata(BLOG, fixture.creatorPublicKey, signed);
+    const relay = accountWithMetadata(RELAY, fixture.relayPublicKey);
+    const result = await verifyRelayCertificate(signed, {
+      blog: BLOG,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey,
+      creatorAccount: creator,
+      relayAccountObject: relay
+    });
+    expect(result.ok).toBe(true);
   });
 
   it('rejects a cert signed by a different creator key', async () => {
