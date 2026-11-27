@@ -5,7 +5,7 @@
 // written to config.json, logs or SQLite.
 
 import { readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { isPlainObject } from './crypto.js';
 import { isHiveAccount, parseProductRef } from './payments.js';
 import { isHivePublicKey } from './signing.js';
@@ -158,7 +158,7 @@ export function loadConfigFile (path: string): RelayConfig {
   } catch (error) {
     throw new Error(`The relay config could not be read: ${(error as Error).message}`);
   }
-  return normalizeConfig(raw, process.cwd());
+  return normalizeConfig(raw, dirname(path));
 }
 
 export function parseDotEnv (text: string): Record<string, string> {

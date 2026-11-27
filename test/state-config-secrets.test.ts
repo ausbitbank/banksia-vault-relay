@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   createRelayBundle,
+  loadConfigFile,
   normalizeConfig,
   openRelayBundle,
   parseDotEnv,
@@ -87,6 +88,25 @@ describe('config and secrets', () => {
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice' })).toThrow();
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'bob/x', relayAccount: 'alice-relay' })).toThrow();
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice-relay', hive: { nodes: ['http://evil.example'] } })).toThrow();
+  });
+
+  it('resolves relative paths against the config file directory', () => {
+    const dir = tempDir();
+    const file = join(dir, 'relay.config.json');
+    writeFileSync(file, JSON.stringify({
+      v: 1,
+      blog: 'alice',
+      product: 'alice/membership',
+      relayAccount: 'alice-relay',
+      bundleFile: 'data/relay-bundle.json',
+      dataDir: 'data',
+      secretFile: 'data/secrets.env',
+      hive: { nodes: ['https://api.hive.blog'] }
+    }), { mode: 0o644 });
+    const config = loadConfigFile(file);
+    expect(config.bundleFile).toBe(join(dir, 'data/relay-bundle.json'));
+    expect(config.dataDir).toBe(join(dir, 'data'));
+    expect(config.secretFile).toBe(join(dir, 'data/secrets.env'));
   });
 
   it('parses dotenv and enforces 0600 secret-file permissions', () => {

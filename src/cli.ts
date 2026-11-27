@@ -195,13 +195,16 @@ async function initCommand (args: ParsedArgs): Promise<number> {
       dryRun: false
     };
     const config = normalizeConfig(rawConfig, baseDir);
-    config.bundleFile = bundleTarget;
-    config.dataDir = dataDir;
-    config.secretFile = join(dataDir, 'secrets.env');
-    mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
+    // Keep paths relative so the same config works on the host and when the
+    // directory is mounted at /app inside the container.
+    config.bundleFile = 'data/relay-bundle.json';
+    config.dataDir = 'data';
+    config.secretFile = 'data/secrets.env';
+    const secretTarget = join(baseDir, config.secretFile);
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     // The config contains no secrets; 0644 lets a non-root container UID read it.
     writeFileSync(target, JSON.stringify(config, null, 2) + '\n', { encoding: 'utf8', mode: 0o644 });
-    writePrivateFile(config.secretFile, [
+    writePrivateFile(secretTarget, [
       '# Banksia Vault relay secrets. Mode 0600. Never commit this file.',
       `RELAY_POSTING_WIF=${postingWif}`,
       `RELAY_BUNDLE_PASSPHRASE=${passphrase}`,
