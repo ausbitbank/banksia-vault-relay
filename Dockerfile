@@ -16,7 +16,6 @@ WORKDIR /app
 COPY --from=build --chown=relay:relay /app/package.json /app/package-lock.json ./
 COPY --from=build --chown=relay:relay /app/node_modules ./node_modules
 COPY --from=build --chown=relay:relay /app/dist ./dist
-COPY --chown=relay:relay docs ./docs
 COPY --chown=relay:relay README.md LICENSE SECURITY.md ./
 USER relay:relay
 EXPOSE 8787
