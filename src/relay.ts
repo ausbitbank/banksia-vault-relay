@@ -508,7 +508,14 @@ export class Relay {
       entries,
       signer: this.config.relayAccount,
       certificate: this.certificate!,
-      sign: payload => this.sign(payload, this.secrets.postingWif),
+      sign: async payload => {
+        // Final certificate gate immediately before signing; revocation during
+        // a long wrap loop cannot slip through.
+        if (!(await this.checkCertificate(true))) {
+          throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
+        }
+        return this.sign(payload, this.secrets.postingWif);
+      },
       maxEntries: this.config.bulletin.maxEntries,
       maxBytes: this.config.bulletin.maxBytes
     });
@@ -679,7 +686,12 @@ export class Relay {
       entries,
       signer: this.config.relayAccount,
       certificate: this.certificate!,
-      sign: payload => this.sign(payload, this.secrets.postingWif),
+      sign: async payload => {
+        if (!(await this.checkCertificate(true))) {
+          throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
+        }
+        return this.sign(payload, this.secrets.postingWif);
+      },
       maxEntries: this.config.bulletin.maxEntries,
       maxBytes: this.config.bulletin.maxBytes
     });
