@@ -32,7 +32,7 @@ Docker smoke.
 
 ## Verification
 
-- Relay: `45` tests / `7` files pass; `npm run typecheck` clean; `npm audit`
+- Relay: `47` tests / `7` files pass; `npm run typecheck` clean; `npm audit`
   reports 0 vulnerabilities.
 - Main app companion: full suite `2108` tests / `220` files pass in the companion
   branch; `eslint .` clean.
