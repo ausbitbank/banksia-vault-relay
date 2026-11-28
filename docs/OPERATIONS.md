@@ -57,7 +57,7 @@ variables are present. The encrypted bundle itself must be readable by UID
 
 | Route | Auth | Purpose |
 | --- | --- | --- |
-| `GET /health` | none | liveness, certificate validity, last block |
+| `GET /health` | none | liveness/readiness JSON: `ok` is false when the certificate or bundle period is invalid; the Docker healthcheck reads `ok` |
 | `GET /status` | bearer token | last block, last payment, last bulletin, pending/queued, errors, RC, certificate expiry |
 | `GET /metrics` | bearer token | Prometheus text |
 
