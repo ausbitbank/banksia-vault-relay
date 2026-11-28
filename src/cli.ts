@@ -81,6 +81,7 @@ Usage:
   banksia-vault-relay doctor [--config <path>]
   banksia-vault-relay run [--config <path>] [--dry-run]
   banksia-vault-relay status [--config <path>]
+  banksia-vault-relay backup [--config <path>] [--to <path>]
 
 Init options:
   --blog <account>            creator blog account
@@ -228,6 +229,22 @@ function openDatabase (config: RelayConfig): RelayDatabase {
   return new RelayDatabase(join(config.dataDir, 'relay.sqlite'));
 }
 
+async function backupCommand (args: ParsedArgs): Promise<number> {
+  const config = loadConfigFile(configPath(args));
+  const source = join(config.dataDir, 'relay.sqlite');
+  if (!existsSync(source)) throw new Error(`The relay database does not exist yet: ${source}`);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const target = resolve(process.cwd(), flag(args, 'to') || args.positionals[0] || `relay-backup-${stamp}.sqlite`);
+  const db = openDatabase(config);
+  try {
+    db.backupTo(target);
+  } finally {
+    db.close();
+  }
+  process.stdout.write(`Backup written to ${target} (mode 0600).\n`);
+  return 0;
+}
+
 function loggerFor (secrets?: RelaySecrets, dryRun = false): Logger {
   return new Logger({
     level: dryRun ? 'debug' : 'info',
@@ -346,6 +363,7 @@ export async function main (argv = process.argv.slice(2)): Promise<number> {
       case 'doctor': return await doctorCommand(args);
       case 'run': return await runCommand(args);
       case 'status': return await statusCommand(args);
+      case 'backup': return await backupCommand(args);
       default:
         process.stderr.write(`Unknown command: ${args.command}\n\n${usage()}`);
         return 2;

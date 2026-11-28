@@ -5,7 +5,7 @@
 // Node 22/24, and the repository layer keeps SQL out of the relay logic.
 // WAL, busy timeout and synchronous=NORMAL are set per connection.
 
-import { mkdirSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -197,6 +197,14 @@ export class RelayDatabase {
 
   close (): void {
     this.db.close();
+  }
+
+  /** Consistent online backup using SQLite VACUUM INTO. Refuses to overwrite. */
+  backupTo (target: string): void {
+    if (existsSync(target)) throw new Error(`The backup target already exists: ${target}`);
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    this.db.prepare('VACUUM INTO ?').run(target);
+    try { chmodSync(target, 0o600); } catch { /* best effort */ }
   }
 
   private transaction<T> (fn: () => T): T {

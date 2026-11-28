@@ -104,6 +104,29 @@ describe('SQLite state and outbox', () => {
   });
 });
 
+describe('SQLite backup', () => {
+  it('writes a consistent backup and refuses to overwrite an existing file', () => {
+    const dir = tempDir();
+    const source = join(dir, 'relay.sqlite');
+    const target = join(dir, 'backup.sqlite');
+    const db = new RelayDatabase(source);
+    db.insertGrant({
+      txid: 'f'.repeat(40), blog: 'alice', account: 'bob', readerKey: 'p256:one',
+      sub: 's'.repeat(16), period: '2026-11',
+      expires: new Date(Date.now() + 86_400_000).toISOString(), payment: {}
+    });
+    db.backupTo(target);
+    db.close();
+
+    const copy = new RelayDatabase(target);
+    expect(copy.knownTxids('alice').has('f'.repeat(40))).toBe(true);
+    copy.close();
+    const again = new RelayDatabase(source);
+    expect(() => again.backupTo(target)).toThrow('already exists');
+    again.close();
+  });
+});
+
 describe('config and secrets', () => {
   it('normalizes a safe config and rejects creator=relay, short configs and non-https nodes', () => {
     const config = normalizeConfig({

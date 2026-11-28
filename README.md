@@ -81,6 +81,7 @@ chmod 644 relay.config.json
 | `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, product, container, no-broadcast sample bulletin |
 | `run` | run the poll/issue loop and admin server; `--dry-run` writes/broadcasts nothing |
 | `status` | print the status JSON from SQLite |
+| `backup` | consistent online SQLite backup (`--to <path>`), mode 0600, never overwrites |
 
 ## How it works
 

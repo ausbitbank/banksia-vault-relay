@@ -134,10 +134,23 @@ grants immediately. Existing bulletins remain on chain but readers hide them.
 in-memory bundle reference. A broadcast already in flight is reconciled on the
 next start.
 
+## Backup and restore
+
+Take an online, consistent backup without stopping the relay:
+
+```bash
+node dist/cli.js backup --config relay.config.json --to /secure/relay-2026-11.sqlite
+```
+
+The backup uses SQLite `VACUUM INTO`, writes mode 0600 and refuses to overwrite
+an existing file. Restore by stopping the relay and replacing
+`data/relay.sqlite` with the backup (remove stale `-wal`/`-shm` files first), then
+run `doctor` before starting.
+
 ## Upgrades
 
 1. Stop the container.
-2. Back up `data/relay.sqlite` (use SQLite `.backup` or copy the DB with WAL).
+2. Run `relay backup --to <path>` or stop and copy the database.
 3. Build the new image and run `doctor`.
 4. Start. Old outbox rows are retried idempotently.
 
