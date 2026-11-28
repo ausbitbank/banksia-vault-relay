@@ -125,7 +125,10 @@ grants immediately. Existing bulletins remain on chain but readers hide them.
 - `period`, `bundleCurrent`, `lastBlock`, `lastPaymentAt`, `lastBulletin`
 - `lastBulletin.version`, `.parts`, `.shards`
 - `pendingGrants`, `queuedGrants`, `grantedGrants`, `pendingOutbox`
-- `errors`, `lastError`, `relayRc`
+- `errors`, `warnings`, `lastError`, `relayRc`
+- warnings include `bundle-period-stale`, `certificate-invalid:*`,
+  `certificate-expires-soon` (under 14 days), `relay-rc-low` (under 5%) and
+  `outbox-pending`
 - `dryRun`, `startedAt`, `lastPollAt`
 
 ## Graceful shutdown

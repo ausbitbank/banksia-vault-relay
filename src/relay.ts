@@ -97,6 +97,7 @@ export interface RelayStatus {
   grantedGrants: number;
   pendingOutbox: number;
   errors: number;
+  warnings: string[];
   lastError: string;
   lastErrorAt: string;
   relayRc: { rc: number | null; maxRc: number | null };
@@ -1021,13 +1022,26 @@ export class Relay {
         (isPlainObject(cached.cert) ? String(cached.cert.notAfter || '') : ''),
       checkedAt: cached.checkedAt
     } : this.certificateState;
+    const bundleCurrent = this.bundleIsCurrent();
+    const certificateValid = (this.certificateReason === 'ok') ||
+      (!this.certificateCheckedAt && Boolean(cached?.valid));
+    const warnings: string[] = [];
+    if (!bundleCurrent) warnings.push('bundle-period-stale');
+    if (!certificateValid) warnings.push(`certificate-invalid:${this.certificateReason || cached?.reason || 'unknown'}`);
+    if (certificateValid && this.certificate?.notAfter) {
+      const remaining = Date.parse(this.certificate.notAfter) - this.clock.now();
+      if (Number.isFinite(remaining) && remaining < 14 * 86_400_000) warnings.push('certificate-expires-soon');
+    }
+    if (this.relayRc.maxRc && this.relayRc.rc !== null && this.relayRc.rc / this.relayRc.maxRc < 0.05) {
+      warnings.push('relay-rc-low');
+    }
+    if (counts.pendingOutbox > 0) warnings.push('outbox-pending');
     return {
-      ok: ((this.certificateReason === 'ok') || (!this.certificateCheckedAt && Boolean(cached?.valid))) &&
-        this.bundleIsCurrent(),
+      ok: certificateValid && bundleCurrent,
       blog: this.config.blog,
       relayAccount: this.config.relayAccount,
       period: this.bundle?.period || '',
-      bundleCurrent: this.bundleIsCurrent(),
+      bundleCurrent,
       relayPublicKey: this.relayPublicKey,
       certificate: this.certificateCheckedAt ? this.certificateState : fallbackCertificate,
       lastBlock: this.lastBlock || Number(this.db.getMeta('lastBlock') || 0),
@@ -1046,6 +1060,7 @@ export class Relay {
       grantedGrants: counts.grantedGrants,
       pendingOutbox: counts.pendingOutbox,
       errors: this.errors,
+      warnings,
       lastError: this.lastError,
       lastErrorAt: this.lastErrorAt,
       relayRc: this.relayRc,

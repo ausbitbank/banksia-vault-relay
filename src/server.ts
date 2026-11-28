@@ -87,6 +87,12 @@ export function prometheusText (status: RelayStatus, uptimeSeconds: number): str
     '# HELP banksia_relay_errors Total cycle errors since start.',
     '# TYPE banksia_relay_errors counter',
     `banksia_relay_errors ${metricNumber(status.errors)}`,
+    '# HELP banksia_relay_warnings Current operational warning count.',
+    '# TYPE banksia_relay_warnings gauge',
+    `banksia_relay_warnings ${metricNumber(status.warnings.length)}`,
+    '# HELP banksia_relay_bundle_current 1 when the relay bundle period is the current UTC month.',
+    '# TYPE banksia_relay_bundle_current gauge',
+    `banksia_relay_bundle_current ${status.bundleCurrent ? 1 : 0}`,
     '# HELP banksia_relay_certificate_valid 1 when the creator certificate verifies.',
     '# TYPE banksia_relay_certificate_valid gauge',
     `banksia_relay_certificate_valid ${status.certificate.valid ? 1 : 0}`,
@@ -123,6 +129,7 @@ export function createAdminServer (options: AdminServerOptions): Server {
           certificateValid: status.certificate.valid,
           bundlePeriod: status.period,
           bundleCurrent: status.bundleCurrent,
+          warnings: status.warnings,
           lastBlock: status.lastBlock
         });
         return;

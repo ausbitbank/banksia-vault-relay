@@ -29,6 +29,7 @@ const status: RelayStatus = {
   grantedGrants: 5,
   pendingOutbox: 0,
   errors: 1,
+  warnings: [],
   lastError: 'test',
   lastErrorAt: '2026-11-28T00:00:00.000Z',
   relayRc: { rc: 100, maxRc: 200 },
@@ -93,6 +94,7 @@ describe('admin HTTP surface', () => {
     const text = await metrics.text();
     expect(text).toContain('banksia_relay_pending_grants 2');
     expect(text).toContain('banksia_relay_certificate_valid 1');
+    expect(text).toContain('banksia_relay_warnings 0');
   });
 
   it('has no CORS and no write endpoints', async () => {

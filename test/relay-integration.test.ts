@@ -278,6 +278,7 @@ describe('mocked Hive integration', () => {
     expect(hive.broadcasts).toHaveLength(0);
     expect(db.pendingGrants(BLOG)).toHaveLength(0);
     expect(relay.status()).toMatchObject({ ok: false, bundleCurrent: false, period: '2026-10' });
+    expect(relay.status().warnings).toContain('bundle-period-stale');
   });
 
   it('rejects a payment with the wrong amount and issues nothing', async () => {
