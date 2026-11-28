@@ -31,7 +31,7 @@ export interface RelayConfig {
   dataDir: string;
   secretFile: string;
   hive: HiveNodesConfig;
-  bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number };
+  bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number; v2: boolean; shardThreshold: number };
   admin: { host: string; port: number; enabled: boolean };
   dryRun: boolean;
 }
@@ -140,7 +140,9 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
     bulletin: {
       maxEntries: positiveInt(bulletinRaw.maxEntries, 300, 1, 300),
       maxBytes: positiveInt(bulletinRaw.maxBytes, 60_000, 1_000, 100_000),
-      certificateCheckMs: positiveInt(bulletinRaw.certificateCheckMs, 60_000, 10_000, 3_600_000)
+      certificateCheckMs: positiveInt(bulletinRaw.certificateCheckMs, 60_000, 10_000, 3_600_000),
+      v2: boolean(bulletinRaw.v2, true),
+      shardThreshold: positiveInt(bulletinRaw.shardThreshold, 300, 1, 100_000)
     },
     admin: {
       host,

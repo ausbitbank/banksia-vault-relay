@@ -36,6 +36,7 @@ export interface BulletinRow {
   state: BulletinState;
   manifest_json: string;
   parts_json: string;
+  ring_id: string;
   error: string;
   created_at: string;
   updated_at: string;
@@ -63,6 +64,7 @@ export interface ReaderRow {
 export interface NewGrant {
   txid: string;
   blog: string;
+  account?: string;
   readerKey: string;
   sub: string;
   period: string;
@@ -75,8 +77,28 @@ export interface NewBulletin {
   period: string;
   seq: number;
   manifest: unknown;
+  ringId?: string;
   parts: Array<{ permlink: string; hash: string; entries: number; part: unknown }>;
+  shards?: Array<{
+    index: number;
+    rev: number;
+    hash: string;
+    permlink: string;
+    object?: unknown;
+  }>;
   ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }>;
+}
+
+export interface ShardRow {
+  blog: string;
+  period: string;
+  shard: number;
+  rev: number;
+  hash: string;
+  permlink: string;
+  object_json: string;
+  ring_id: string;
+  updated_at: string;
 }
 
 export class RelayDatabase {
@@ -148,7 +170,29 @@ export class RelayDatabase {
         valid INTEGER NOT NULL,
         reason TEXT NOT NULL DEFAULT ''
       );
+      CREATE TABLE IF NOT EXISTS shards (
+        blog TEXT NOT NULL,
+        period TEXT NOT NULL,
+        shard INTEGER NOT NULL,
+        rev INTEGER NOT NULL,
+        hash TEXT NOT NULL,
+        permlink TEXT NOT NULL,
+        object_json TEXT NOT NULL,
+        ring_id TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (blog, period, shard)
+      );
+      CREATE INDEX IF NOT EXISTS idx_shards_period ON shards(blog, period);
     `);
+    this.ensureColumn('grants', 'account', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('bulletins', 'ring_id', "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private ensureColumn (table: string, column: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>;
+    if (!columns.some(item => item.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   close (): void {
@@ -182,11 +226,12 @@ export class RelayDatabase {
     const stamp = now.toISOString();
     const result = this.db.prepare(`
       INSERT OR IGNORE INTO grants
-        (txid, blog, reader_key, sub, period, seq, state, expires, payment_json, bulletin_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, ?, ?)
+        (txid, blog, account, reader_key, sub, period, seq, state, expires, payment_json, bulletin_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, ?, ?)
     `).run(
       grant.txid,
       grant.blog,
+      grant.account || '',
       grant.readerKey,
       grant.sub,
       grant.period,
@@ -219,6 +264,39 @@ export class RelayDatabase {
     `).all(blog, nowIso) as unknown as ReaderRow[];
   }
 
+  /** One row per reader key with its subscriber account and latest expiry. */
+  activeReaderAccounts (blog: string, nowIso: string): Array<{ account: string; reader_key: string; expires: string }> {
+    return this.db.prepare(`
+      SELECT account, reader_key, MAX(expires) AS expires
+      FROM grants
+      WHERE blog = ? AND state IN ('pending','queued','granted') AND expires > ?
+      GROUP BY account, reader_key
+      ORDER BY account, reader_key
+    `).all(blog, nowIso) as unknown as Array<{ account: string; reader_key: string; expires: string }>;
+  }
+
+  /** Active subscriber accounts and their newest expiry. */
+  activeSubscribers (blog: string, nowIso: string): Array<{ account: string; expires: string }> {
+    return this.db.prepare(`
+      SELECT account, MAX(expires) AS expires
+      FROM grants
+      WHERE blog = ? AND account != '' AND state IN ('pending','queued','granted') AND expires > ?
+      GROUP BY account
+      ORDER BY account
+    `).all(blog, nowIso) as unknown as Array<{ account: string; expires: string }>;
+  }
+
+  latestBulletin (blog: string, period: string): BulletinRow | null {
+    const row = this.db.prepare('SELECT * FROM bulletins WHERE blog = ? AND period = ? ORDER BY id DESC LIMIT 1')
+      .get(blog, period) as unknown as BulletinRow | undefined;
+    return row ?? null;
+  }
+
+  getShards (blog: string, period: string): ShardRow[] {
+    return this.db.prepare('SELECT * FROM shards WHERE blog = ? AND period = ? ORDER BY shard')
+      .all(blog, period) as unknown as ShardRow[];
+  }
+
   maxSeq (blog: string, period: string): number {
     const row = this.db.prepare('SELECT MAX(seq) AS seq FROM bulletins WHERE blog = ? AND period = ?')
       .get(blog, period) as { seq?: number | null } | undefined;
@@ -239,14 +317,15 @@ export class RelayDatabase {
     const stamp = now.toISOString();
     return this.transaction(() => {
       const result = this.db.prepare(`
-        INSERT INTO bulletins (blog, period, seq, state, manifest_json, parts_json, error, created_at, updated_at, published_at)
-        VALUES (?, ?, ?, 'signed', ?, ?, '', ?, ?, NULL)
+        INSERT INTO bulletins (blog, period, seq, state, manifest_json, parts_json, ring_id, error, created_at, updated_at, published_at)
+        VALUES (?, ?, ?, 'signed', ?, ?, ?, '', ?, ?, NULL)
       `).run(
         input.blog,
         input.period,
         input.seq,
         JSON.stringify(input.manifest),
         JSON.stringify(input.parts),
+        input.ringId || '',
         stamp,
         stamp
       ) as { lastInsertRowid: number | bigint };
@@ -256,6 +335,26 @@ export class RelayDatabase {
           INSERT INTO outbox (bulletin_id, kind, permlink, body_json, state, attempts, last_error, created_at, updated_at)
           VALUES (?, ?, ?, ?, 'pending', 0, '', ?, ?)
         `).run(bulletinId, op.kind, op.permlink, JSON.stringify(op.body), stamp, stamp);
+      }
+      for (const shard of input.shards || []) {
+        this.db.prepare(`
+          INSERT INTO shards (blog, period, shard, rev, hash, permlink, object_json, ring_id, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(blog, period, shard) DO UPDATE SET
+            rev = excluded.rev, hash = excluded.hash, permlink = excluded.permlink,
+            object_json = CASE WHEN excluded.object_json = '' THEN shards.object_json ELSE excluded.object_json END,
+            ring_id = excluded.ring_id, updated_at = excluded.updated_at
+        `).run(
+          input.blog,
+          input.period,
+          shard.index,
+          shard.rev,
+          shard.hash,
+          shard.permlink,
+          shard.object === undefined ? '' : JSON.stringify(shard.object),
+          input.ringId || '',
+          stamp
+        );
       }
       this.db.prepare(`
         UPDATE grants SET state = 'queued', bulletin_id = ?, seq = ?, updated_at = ?

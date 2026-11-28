@@ -1,6 +1,7 @@
 import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
   createRelayBundle,
@@ -34,6 +35,36 @@ describe('SQLite state and outbox', () => {
     expect(db.insertGrant(grant)).toBe(false);
     expect(db.knownTxids('alice').size).toBe(1);
     expect(db.pendingGrants('alice')).toHaveLength(1);
+    db.close();
+  });
+
+  it('migrates a v0.1.0 database to add account and shard state', () => {
+    const file = join(tempDir(), 'old.sqlite');
+    const old = new DatabaseSync(file);
+    old.exec(`
+      CREATE TABLE grants (
+        txid TEXT PRIMARY KEY, blog TEXT NOT NULL, reader_key TEXT NOT NULL,
+        sub TEXT NOT NULL, period TEXT NOT NULL, seq INTEGER,
+        state TEXT NOT NULL, expires TEXT NOT NULL, payment_json TEXT NOT NULL,
+        bulletin_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+      );
+      CREATE TABLE bulletins (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, blog TEXT NOT NULL, period TEXT NOT NULL,
+        seq INTEGER NOT NULL, state TEXT NOT NULL, manifest_json TEXT NOT NULL,
+        parts_json TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL, published_at TEXT,
+        UNIQUE (blog, period, seq)
+      );
+    `);
+    old.close();
+    const db = new RelayDatabase(file);
+    db.insertGrant({
+      txid: 'e'.repeat(40), blog: 'alice', account: 'bob', readerKey: 'p256:new',
+      sub: 's'.repeat(16), period: '2026-11',
+      expires: new Date(Date.now() + 86_400_000).toISOString(), payment: {}
+    });
+    expect(db.activeReaderAccounts('alice', new Date().toISOString()))
+      .toEqual([{ account: 'bob', reader_key: 'p256:new', expires: expect.any(String) }]);
     db.close();
   });
 
@@ -85,6 +116,9 @@ describe('config and secrets', () => {
     expect(config.blog).toBe('alice');
     expect(config.hive.nodes).toEqual(['https://api.hive.blog']);
     expect(config.admin.host).toBe('127.0.0.1');
+    expect(config.bulletin.v2).toBe(true);
+    expect(config.bulletin.shardThreshold).toBe(300);
+    expect(normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice-relay', bulletin: { v2: false } }).bulletin.v2).toBe(false);
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice' })).toThrow();
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'bob/x', relayAccount: 'alice-relay' })).toThrow();
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice-relay', hive: { nodes: ['http://evil.example'] } })).toThrow();

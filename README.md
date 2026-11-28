@@ -90,11 +90,17 @@ chmod 644 relay.config.json
 5. Verify recipient, amount, product, reader key, `sub`, one-time 40-day window,
    recurrence and txid uniqueness.
 6. Persist the grant (`txid` primary key) before any chain write.
-7. Build a signed manifest and parts, persist the outbox atomically, then
-   broadcast. A crash is reconciled with the same deterministic permlinks.
-8. Mark grants only after every outbox item is on chain.
-9. Re-check the certificate every 60 s and before every issuance; revocation
-   stops new grants immediately.
+7. Include reader device keys registered under each active subscriber account,
+   so a member's other authorized devices keep access.
+8. Build a signed manifest and comments, persist the outbox atomically, then
+   broadcast parts/shards before the manifest. A crash is reconciled with the
+   same deterministic permlinks.
+9. Use v2 sharded bulletins above the configured threshold (default 300 entries)
+   or after a blog has adopted v2. Unchanged shards keep their revision/hash;
+   only changed shards are republished.
+10. Mark grants only after every outbox item is on chain.
+11. Re-check the certificate every 60 s and before every issuance; revocation
+    stops new grants immediately.
 
 ## Limits
 

@@ -22,7 +22,7 @@ const status: RelayStatus = {
   },
   lastBlock: 100,
   lastPaymentAt: '2026-11-28T00:00:00.000Z',
-  lastBulletin: { seq: 1, permlink: 'vault-2026-11-1', publishedAt: '2026-11-28T00:00:00.000Z', state: 'published' },
+  lastBulletin: { seq: 1, permlink: 'vault-2026-11-1', publishedAt: '2026-11-28T00:00:00.000Z', state: 'published', version: 1, parts: 0, shards: 0 },
   pendingGrants: 2,
   queuedGrants: 0,
   grantedGrants: 5,

@@ -1,0 +1,36 @@
+{
+  "v": 1,
+  "blog": "alice",
+  "product": "alice/membership",
+  "container": "banksia-vault",
+  "relayAccount": "alice-relay",
+  "bundleFile": "data/relay-bundle.json",
+  "dataDir": "data",
+  "secretFile": "data/secrets.env",
+  "hive": {
+    "nodes": [
+      "https://api.hive.blog",
+      "https://api.deathwing.me",
+      "https://api.openhive.network"
+    ],
+    "timeoutMs": 10000,
+    "pollIntervalMs": 30000,
+    "confirmations": 20,
+    "historyPages": 10,
+    "historyLimit": 1000,
+    "allowInsecureLocalhost": false
+  },
+  "bulletin": {
+    "maxEntries": 300,
+    "maxBytes": 60000,
+    "certificateCheckMs": 60000,
+    "v2": true,
+    "shardThreshold": 300
+  },
+  "admin": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "enabled": true
+  },
+  "dryRun": false
+}

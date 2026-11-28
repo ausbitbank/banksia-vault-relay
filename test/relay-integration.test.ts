@@ -11,6 +11,9 @@ import {
   RelayDatabase,
   unwrapRingKey,
   verifyRelayBulletin,
+  mergeVerifiedShards,
+  shardCountForEntries,
+  shardIndexForRkt,
   type HiveClient
 } from '../src/index.js';
 import { base64UrlEncode, randomBytes } from '../src/crypto.js';
@@ -276,6 +279,77 @@ describe('mocked Hive integration', () => {
     expect(db.pendingGrants(BLOG)).toHaveLength(0);
   });
 
+  it('publishes a v2 sharded manifest and reuses unchanged shard revisions', async () => {
+    const { relay, db, hive, fixture, reader } = await setup();
+    relay['config'].bulletin.shardThreshold = 0;
+    relay['config'].bulletin.v2 = true;
+    const first = await relay.cycle();
+    expect(first.issue.issued).toBe(true);
+    expect(hive.broadcasts).toHaveLength(2); // one shard + manifest
+
+    const shardBroadcast = hive.broadcasts[0]!;
+    const manifestBroadcast = hive.broadcasts[1]!;
+    const shard = JSON.parse(String(shardBroadcast.ops[0]![1].json_metadata)).banksia_vault_shard;
+    const manifest = JSON.parse(String(manifestBroadcast.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(manifest.v).toBe(2);
+    expect(manifest.shardCount).toBe(8);
+    expect(manifest.shards).toHaveLength(1);
+    expect(manifest.shards[0][1]).toBe(1);
+    expect(manifest.shards[0][2]).toBe(await (await import('../src/index.js')).shardHash(shard));
+    expect(shard.entries[0][0]).toHaveLength(11);
+
+    const verified = await verifyRelayBulletin(manifest, {
+      certificate: fixture.cert,
+      certHash: fixture.certHash,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey
+    });
+    expect(verified.ok).toBe(true);
+
+    const merged = await mergeVerifiedShards(manifest, async permlink => {
+      return hive.posts.get(`${RELAY}/${permlink}`) ?? null;
+    });
+    expect(merged?.entries).toHaveLength(1);
+    expect(merged?.entries?.[0]?.rkt).toBe(await (await import('../src/index.js')).readerKeyThumbprint(reader.publicKey));
+
+    // A newer payment for the same reader changes the same shard, so its
+    // revision must advance while the manifest sequence advances too.
+    const later = new Date(Date.now() + 60_000).toISOString();
+    db.insertGrant({
+      txid: 'd'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: manifest.period,
+      expires: new Date(Date.parse(later) + 30 * 86_400_000).toISOString(),
+      payment: {}
+    });
+    const second = await relay.cycle();
+    expect(second.issue.issued).toBe(true);
+    const secondManifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(secondManifest.shards[0][1]).toBe(2);
+    expect(secondManifest.shards[0][2]).not.toBe(manifest.shards[0][2]);
+    expect(relay.status().lastBulletin).toMatchObject({ version: 2, shards: 1, parts: 0 });
+  });
+
+  it('includes reader device keys registered for an active subscriber account', async () => {
+    const { relay, hive, reader } = await setup();
+    const extra = await makeReaderKeyPair();
+    hive.accounts.set('bob', {
+      name: 'bob',
+      posting_json_metadata: JSON.stringify({
+        'banksia.io': { reader: { v: 1, devices: { [BLOG]: [reader.publicKey, extra.publicKey] } } }
+      })
+    });
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    const manifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(manifest.entries).toHaveLength(2);
+    const rkts = await Promise.all([reader.publicKey, extra.publicKey].map(key => import('../src/index.js').then(m => m.readerKeyThumbprint(key))));
+    expect(manifest.entries.map((entry: { rkt: string }) => entry.rkt).sort()).toEqual(rkts.sort());
+  });
+
   it('publishes a signed manifest with parts when the entry list is large', async () => {
     const { relay, db, hive } = await setup();
     // Add four more readers so the configured 2-entry cap forces parts.
@@ -297,8 +371,12 @@ describe('mocked Hive integration', () => {
     const result = await relay.cycle();
     expect(result.issue.issued).toBe(true);
     expect(result.issue.parts).toBe(3);
-    expect(hive.broadcasts).toHaveLength(4); // manifest + 3 parts
-    const manifest = JSON.parse(String(hive.broadcasts[0]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(hive.broadcasts).toHaveLength(4); // 3 parts, then the manifest
+    const last = hive.broadcasts[hive.broadcasts.length - 1]!;
+    const first = hive.broadcasts[0]!;
+    const manifest = JSON.parse(String(last.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    const part = JSON.parse(String(first.ops[0]![1].json_metadata)).banksia_vault_bulletin_part;
+    expect(part.part).toBe(1);
     expect(manifest.parts).toHaveLength(3);
     expect(manifest.entries).toHaveLength(0);
     expect(db.statusCounts(BLOG).grantedGrants).toBe(5);

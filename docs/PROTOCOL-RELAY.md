@@ -100,6 +100,38 @@ Rules:
 8. Multi-part bulletins use the v1 manifest/parts format. Manifest and parts are
    both authored by the relay account. Part hashes are signed by the manifest.
 
+### 3.1 v2 sharded bulletins
+
+The relay implements the v2 sharded-bulletin extension. Above
+`bulletin.shardThreshold` entries (default 300), or once the latest bulletin for
+the period is already `v: 2`, the relay publishes a sharded manifest:
+
+- `v: 2`, no `entries`, `shardCount` is a power of two from 8 to 1024, and
+  `shards` is `[index, revision, sha256Base64Url(canonicalJson(shard))]`.
+- The signature prefix is `banksia.vault.bulletin.v2|`; the keyring hash and all
+  descriptors are covered.
+- Shard comments are authored by the relay account, parented under the creator's
+  container, and named `vault-<period>-s<index>-r<revision>`.
+- Shard tuples are `[rktB64u, epk, iv, ct, expiresEpochSeconds]`, sorted by
+  `rktB64u` before hashing.
+- Shards are broadcast before the manifest, so a reader never sees a signed
+  pointer to a missing shard.
+- Unchanged shards keep their revision/hash/permlink. A changed shard gets
+  `previous revision + 1`. A new ring key rewraps every entry and advances each
+  changed shard.
+- `ringId` is the bundle's optional opaque id, falling back to
+  `sha256(ringKey)`. It is used only to decide whether previously wrapped
+  entries can be reused; readers ignore it.
+- Set `bulletin.v2` to `false` to force the v1 part format for older readers.
+
+### 3.2 Reader devices
+
+Active subscriber accounts are fetched in batches of 100 and their
+`banksia.io.reader.devices["<blog>"]` keys are included with that account's
+subscription expiry. A payment memo reader key is always included even if the
+registry is missing. This keeps multi-device readers working when the relay, not
+the dashboard, issues the bulletin.
+
 ## 4. Reader verification order
 
 1. Resolve the creator's current `blog.vault.relay` certificate.

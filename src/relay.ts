@@ -21,11 +21,18 @@ import {
 import {
   bulletinPermlink,
   buildRelayBulletinBundle,
+  buildRelayShardedBulletin,
+  expandRkt,
   mergeVerifiedParts,
+  planShardUpdates,
+  shardCountForEntries,
   verifyRelayBulletin,
-  type BulletinEntry
+  type BulletinEntry,
+  type PlannedShard,
+  type ShardTuple
 } from './bulletin.js';
 import { openRelayBundle, zeroBundlePlaintext, type RelayBundlePlaintext } from './bundle.js';
+import { readerDevicesForAccount } from './devices.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
 import type { HiveClient, HiveContent } from './hive.js';
@@ -47,6 +54,8 @@ import { isHivePublicKey, publicKeyForWif, signPostingPayload, verifyPostingSign
 const HISTORY_LOW = 2 ** 2 + 2 ** 49;
 const HISTORY_HIGH = 2 ** 19 + 2 ** 20;
 const PRODUCT_CACHE_MS = 60_000;
+const DEVICE_CACHE_MS = 5 * 60_000;
+const ACCOUNT_BATCH = 100;
 
 export interface RelayClock {
   now(): number;
@@ -73,7 +82,15 @@ export interface RelayStatus {
   certificate: { valid: boolean; reason: string; hash: string; notAfter: string; checkedAt: string };
   lastBlock: number;
   lastPaymentAt: string;
-  lastBulletin: { seq: number; permlink: string; publishedAt: string; state: string } | null;
+  lastBulletin: {
+    seq: number;
+    permlink: string;
+    publishedAt: string;
+    state: string;
+    version: number;
+    parts: number;
+    shards: number;
+  } | null;
   pendingGrants: number;
   queuedGrants: number;
   grantedGrants: number;
@@ -110,7 +127,9 @@ export class Relay {
   private certificateReason = 'not-checked';
   private certificateCheckedAt = 0;
   private productCache: ProductCache | null = null;
+  private deviceCache = new Map<string, { expires: number; keys: string[] }>();
   private relayPublicKey = '';
+  private ringId = '';
   private stopped = true;
   private timer: NodeJS.Timeout | null = null;
   private stoppingResolve: (() => void) | null = null;
@@ -150,6 +169,7 @@ export class Relay {
       relayAccount: this.config.relayAccount
     });
     this.bundle = opened.plaintext;
+    this.ringId = opened.plaintext.ringId || await sha256Hex(opened.plaintext.ringKey);
     if (opened.plaintext.period !== currentPeriod(this.clock.now())) {
       this.logger.warn('Relay bundle period is not the current UTC month.', {
         bundlePeriod: opened.plaintext.period,
@@ -396,6 +416,7 @@ export class Relay {
         const isNew = this.db.insertGrant({
           txid: payment.txid,
           blog: this.config.blog,
+          account: payment.from,
           readerKey: payment.readerKey,
           sub: payment.sub,
           period: this.bundle?.period || currentPeriod(this.clock.now()),
@@ -454,26 +475,122 @@ export class Relay {
     return Math.max(this.db.maxSeq(this.config.blog, period), onChain) + 1;
   }
 
-  private async buildEntries (): Promise<BulletinEntry[]> {
+  /** Cached reader device keys for active subscriber accounts. */
+  private async registeredDevices (accounts: string[]): Promise<Map<string, string[]>> {
+    const now = this.clock.now();
+    const out = new Map<string, string[]>();
+    const missing: string[] = [];
+    for (const account of accounts) {
+      const cached = this.deviceCache.get(account);
+      if (cached && cached.expires > now) out.set(account, cached.keys);
+      else missing.push(account);
+    }
+    for (let offset = 0; offset < missing.length; offset += ACCOUNT_BATCH) {
+      const batch = missing.slice(offset, offset + ACCOUNT_BATCH);
+      let accountsResult: unknown[] = [];
+      try {
+        accountsResult = await this.hive.getAccounts(batch);
+      } catch (error) {
+        this.recordError(error);
+        for (const account of batch) out.set(account, []);
+        continue;
+      }
+      const byName = new Map<string, unknown>();
+      for (const account of accountsResult) {
+        const name = normalizeAccount((account as { name?: unknown } | null)?.name);
+        if (name) byName.set(name, account);
+      }
+      for (const account of batch) {
+        const keys = readerDevicesForAccount(byName.get(account), this.config.blog);
+        this.deviceCache.set(account, { expires: now + DEVICE_CACHE_MS, keys });
+        out.set(account, keys);
+      }
+    }
+    return out;
+  }
+
+  /** Existing wrapped entries that may be reused for this ring key. */
+  private reusableEntries (): Map<string, BulletinEntry> {
+    const reuse = new Map<string, BulletinEntry>();
+    if (!this.bundle) return reuse;
+    const latest = this.db.latestBulletin(this.config.blog, this.bundle.period);
+    if (!latest || latest.ring_id !== this.ringId) return reuse;
+    for (const row of this.db.getShards(this.config.blog, this.bundle.period)) {
+      try {
+        const shard = JSON.parse(row.object_json) as { entries?: ShardTuple[] };
+        for (const tuple of shard.entries || []) {
+          const rkt = typeof tuple?.[0] === 'string' ? expandRkt(tuple[0]) : '';
+          if (!/^[0-9a-f]{16}$/.test(rkt) || typeof tuple[1] !== 'string' || typeof tuple[2] !== 'string' ||
+            typeof tuple[3] !== 'string' || !Number.isInteger(tuple[4])) continue;
+          reuse.set(rkt, {
+            rkt,
+            alg: 'P256-HKDF-SHA256-A256GCM',
+            epk: tuple[1],
+            iv: tuple[2],
+            ct: tuple[3],
+            tier: 'member',
+            expires: new Date(tuple[4] * 1000).toISOString()
+          });
+        }
+      } catch {
+        // A corrupt historical shard is not reusable; it will be rewritten.
+      }
+    }
+    return reuse;
+  }
+
+  /** Wrap the ring key for every reader in the supplied map. */
+  private async buildReaderEntries (readers: Map<string, string>): Promise<BulletinEntry[]> {
     if (!this.bundle) throw new Error('The relay bundle is locked.');
-    const readers = this.db.activeReaders(this.config.blog, new Date(this.clock.now()).toISOString());
+    const reuse = this.reusableEntries();
     const entries: BulletinEntry[] = [];
     const seen = new Set<string>();
-    for (const reader of readers) {
-      const rkt = await readerKeyThumbprint(reader.reader_key);
+    for (const [readerKey, expiry] of readers) {
+      const rkt = await readerKeyThumbprint(readerKey);
       if (seen.has(rkt)) continue;
       seen.add(rkt);
+      const expires = new Date(expiry).toISOString();
+      const existing = reuse.get(rkt);
+      if (existing && Date.parse(existing.expires) === Date.parse(expires)) {
+        entries.push(existing);
+        continue;
+      }
       const header = {
         blog: this.config.blog,
         rkt,
         period: this.bundle.period,
         tier: 'member',
-        expires: reader.expires
+        expires
       };
-      const wrapped = await wrapRingKey(this.bundle.ringKey, reader.reader_key, header);
-      entries.push({ rkt, ...wrapped, tier: 'member', expires: reader.expires });
+      const wrapped = await wrapRingKey(this.bundle.ringKey, readerKey, header);
+      entries.push({ rkt, ...wrapped, tier: 'member', expires });
     }
     return entries;
+  }
+
+  /** Build entries from active payments plus registered reader devices. */
+  private async buildEntries (): Promise<BulletinEntry[]> {
+    const nowIso = new Date(this.clock.now()).toISOString();
+    const rows = this.db.activeReaderAccounts(this.config.blog, nowIso);
+    const readers = new Map<string, string>();
+    const accounts = [...new Set(rows.map(row => row.account).filter(Boolean))];
+    const devices = accounts.length ? await this.registeredDevices(accounts) : new Map<string, string[]>();
+    for (const row of rows) {
+      if (!readers.has(row.reader_key) || Date.parse(row.expires) > Date.parse(readers.get(row.reader_key)!)) {
+        readers.set(row.reader_key, row.expires);
+      }
+      for (const key of devices.get(row.account) || []) {
+        if (!readers.has(key) || Date.parse(row.expires) > Date.parse(readers.get(key)!)) {
+          readers.set(key, row.expires);
+        }
+      }
+    }
+    // Older databases may not have an account column populated yet; keep the
+    // primary payment keys so upgrading never drops a subscriber.
+    for (const row of this.db.activeReaders(this.config.blog, nowIso)) {
+      if (!readers.has(row.reader_key)) readers.set(row.reader_key, row.expires);
+    }
+    return this.buildReaderEntries(readers);
   }
 
   private commentOperation (permlink: string, metadata: Record<string, unknown>, body: string): [string, Record<string, unknown>] {
@@ -489,7 +606,15 @@ export class Relay {
   }
 
   /** Build, persist and publish one bulletin when grants are pending. */
-  async issuePending (): Promise<{ issued: boolean; seq?: number; permlink?: string; entries?: number; parts?: number }> {
+  async issuePending (): Promise<{
+    issued: boolean;
+    seq?: number;
+    permlink?: string;
+    entries?: number;
+    parts?: number;
+    shards?: number;
+    updatedShards?: number;
+  }> {
     if (!this.bundle) throw new Error('The relay bundle is locked.');
     if (this.db.unfinishedBulletin(this.config.blog)) return { issued: false };
     const pending = this.db.pendingGrants(this.config.blog);
@@ -499,44 +624,114 @@ export class Relay {
     const period = this.bundle.period;
     const seq = await this.nextSeq(period);
     const entries = await this.buildEntries();
-    const bundle = await buildRelayBulletinBundle({
-      blog: this.config.blog,
-      period,
-      seq,
-      keyring: this.bundle.keyring,
-      ringKey: this.bundle.ringKey,
-      entries,
-      signer: this.config.relayAccount,
-      certificate: this.certificate!,
-      sign: async payload => {
-        // Final certificate gate immediately before signing; revocation during
-        // a long wrap loop cannot slip through.
-        if (!(await this.checkCertificate(true))) {
-          throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
-        }
-        return this.sign(payload, this.secrets.postingWif);
-      },
-      maxEntries: this.config.bulletin.maxEntries,
-      maxBytes: this.config.bulletin.maxBytes
-    });
+    const latest = this.db.latestBulletin(this.config.blog, period);
+    let latestManifest: Record<string, unknown> | null = null;
+    if (latest) {
+      try { latestManifest = JSON.parse(latest.manifest_json) as Record<string, unknown>; } catch { latestManifest = null; }
+    }
+    const useShards = this.config.bulletin.v2 &&
+      (latestManifest?.v === 2 || entries.length > this.config.bulletin.shardThreshold);
+    const sign = async (payload: string): Promise<string> => {
+      // Final certificate gate immediately before signing; revocation during a
+      // long wrap loop cannot slip through.
+      if (!(await this.checkCertificate(true))) {
+        throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
+      }
+      return this.sign(payload, this.secrets.postingWif);
+    };
 
     const base = bulletinPermlink(period, seq);
-    const ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }> = [{
-      kind: 'manifest',
-      permlink: base,
-      body: this.commentOperation(base, {
-        app: 'banksia.io',
-        banksia_vault_bulletin: bundle.bulletin
-      }, 'Vault grant bulletin.')[1]
-    }];
-    for (const part of bundle.parts) {
+    const ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }> = [];
+    let manifest: unknown;
+    let parts: Array<{ permlink: string; hash: string; entries: number; part: unknown }> = [];
+    let plannedShards: PlannedShard[] = [];
+
+    if (useShards) {
+      const existingShards = this.db.getShards(this.config.blog, period).flatMap(row => {
+        try {
+          const object = JSON.parse(row.object_json) as { entries?: ShardTuple[] };
+          if (!Array.isArray(object.entries)) return [];
+          return [{ index: row.shard, rev: row.rev, hash: row.hash, entries: object.entries }];
+        } catch {
+          return [];
+        }
+      });
+      const shardCount = shardCountForEntries(entries.length);
+      const plan = await planShardUpdates({
+        blog: this.config.blog,
+        period,
+        shardCount,
+        entries,
+        existingShards
+      });
+      plannedShards = plan.shards;
+      for (const shard of plan.shards) {
+        if (!shard.changed) continue;
+        ops.push({
+          kind: 'part',
+          permlink: shard.permlink,
+          body: this.commentOperation(shard.permlink, {
+            app: 'banksia.io',
+            banksia_vault_shard: shard.object
+          }, 'Vault grant shard.')[1]
+        });
+      }
+      manifest = await buildRelayShardedBulletin({
+        blog: this.config.blog,
+        period,
+        seq,
+        keyring: this.bundle.keyring,
+        ringKey: this.bundle.ringKey,
+        shardCount,
+        descriptors: plan.descriptors,
+        signer: this.config.relayAccount,
+        certificate: this.certificate!,
+        ringId: this.ringId,
+        sign
+      });
       ops.push({
-        kind: 'part',
-        permlink: part.permlink,
-        body: this.commentOperation(part.permlink, {
+        kind: 'manifest',
+        permlink: base,
+        body: this.commentOperation(base, {
           app: 'banksia.io',
-          banksia_vault_bulletin_part: part.part
-        }, 'Vault grant bulletin part.')[1]
+          banksia_vault_bulletin: manifest
+        }, 'Vault grant bulletin.')[1]
+      });
+    } else {
+      const bundle = await buildRelayBulletinBundle({
+        blog: this.config.blog,
+        period,
+        seq,
+        keyring: this.bundle.keyring,
+        ringKey: this.bundle.ringKey,
+        entries,
+        signer: this.config.relayAccount,
+        certificate: this.certificate!,
+        ringId: this.ringId,
+        sign,
+        maxEntries: this.config.bulletin.maxEntries,
+        maxBytes: this.config.bulletin.maxBytes
+      });
+      manifest = bundle.bulletin;
+      parts = bundle.parts;
+      // Parts/shard comments must exist before the manifest points at them.
+      for (const part of bundle.parts) {
+        ops.push({
+          kind: 'part',
+          permlink: part.permlink,
+          body: this.commentOperation(part.permlink, {
+            app: 'banksia.io',
+            banksia_vault_bulletin_part: part.part
+          }, 'Vault grant bulletin part.')[1]
+        });
+      }
+      ops.push({
+        kind: 'manifest',
+        permlink: base,
+        body: this.commentOperation(base, {
+          app: 'banksia.io',
+          banksia_vault_bulletin: manifest
+        }, 'Vault grant bulletin.')[1]
       });
     }
 
@@ -544,19 +739,38 @@ export class Relay {
       blog: this.config.blog,
       period,
       seq,
-      manifest: bundle.bulletin,
-      parts: bundle.parts,
+      manifest,
+      ringId: this.ringId,
+      parts,
+      shards: plannedShards.map(shard => ({
+        index: shard.index,
+        rev: shard.rev,
+        hash: shard.hash,
+        permlink: shard.permlink,
+        object: shard.object
+      })),
       ops
     }, new Date(this.clock.now()));
     this.logger.info('Signed delegated bulletin queued.', {
       seq,
       permlink: base,
       entries: entries.length,
-      parts: bundle.parts.length,
+      v: useShards ? 2 : 1,
+      parts: parts.length,
+      shards: plannedShards.length,
+      updatedShards: plannedShards.filter(shard => shard.changed).length,
       bulletinId
     });
     await this.publishBulletin(bulletinId);
-    return { issued: true, seq, permlink: base, entries: entries.length, parts: bundle.parts.length };
+    return {
+      issued: true,
+      seq,
+      permlink: base,
+      entries: entries.length,
+      parts: parts.length,
+      shards: plannedShards.length,
+      updatedShards: plannedShards.filter(shard => shard.changed).length
+    };
   }
 
   private async commentExists (permlink: string): Promise<boolean> {
@@ -640,7 +854,10 @@ export class Relay {
     entries: number;
     seq: number;
     permlink: string;
+    version: 1 | 2;
     parts: number;
+    shards: number;
+    updatedShards: number;
     certificate: string;
     operations: number;
   }> {
@@ -669,29 +886,81 @@ export class Relay {
       if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(payment.readerKey, expires);
     }
 
-    const entries: BulletinEntry[] = [];
-    for (const [readerKey, expires] of seenReaders) {
-      const rkt = await readerKeyThumbprint(readerKey);
-      const header = { blog: this.config.blog, rkt, period: this.bundle!.period, tier: 'member', expires };
-      const wrapped = await wrapRingKey(this.bundle!.ringKey, readerKey, header);
-      entries.push({ rkt, ...wrapped, tier: 'member', expires });
+    const entries = await this.buildReaderEntries(seenReaders);
+    const period = this.bundle!.period;
+    const seq = await this.nextSeq(period);
+    const latest = this.db.latestBulletin(this.config.blog, period);
+    let latestManifest: Record<string, unknown> | null = null;
+    if (latest) {
+      try { latestManifest = JSON.parse(latest.manifest_json) as Record<string, unknown>; } catch { latestManifest = null; }
     }
-    const seq = await this.nextSeq(this.bundle!.period);
+    const useShards = this.config.bulletin.v2 &&
+      (latestManifest?.v === 2 || entries.length > this.config.bulletin.shardThreshold);
+    const sign = async (payload: string): Promise<string> => {
+      if (!(await this.checkCertificate(true))) {
+        throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
+      }
+      return this.sign(payload, this.secrets.postingWif);
+    };
+
+    if (useShards) {
+      const existingShards = this.db.getShards(this.config.blog, period).flatMap(row => {
+        try {
+          const object = JSON.parse(row.object_json) as { entries?: ShardTuple[] };
+          if (!Array.isArray(object.entries)) return [];
+          return [{ index: row.shard, rev: row.rev, hash: row.hash, entries: object.entries }];
+        } catch {
+          return [];
+        }
+      });
+      const shardCount = shardCountForEntries(entries.length);
+      const planned = await planShardUpdates({
+        blog: this.config.blog,
+        period,
+        shardCount,
+        entries,
+        existingShards
+      });
+      await buildRelayShardedBulletin({
+        blog: this.config.blog,
+        period,
+        seq,
+        keyring: this.bundle!.keyring,
+        ringKey: this.bundle!.ringKey,
+        shardCount,
+        descriptors: planned.descriptors,
+        signer: this.config.relayAccount,
+        certificate: this.certificate!,
+        ringId: this.ringId,
+        sign
+      });
+      const updated = planned.shards.filter(shard => shard.changed).length;
+      return {
+        plan,
+        payments,
+        entries: entries.length,
+        seq,
+        permlink: bulletinPermlink(period, seq),
+        version: 2,
+        parts: 0,
+        shards: planned.shards.length,
+        updatedShards: updated,
+        certificate: this.certificateHashValue,
+        operations: 1 + updated
+      };
+    }
+
     const bundle = await buildRelayBulletinBundle({
       blog: this.config.blog,
-      period: this.bundle!.period,
+      period,
       seq,
       keyring: this.bundle!.keyring,
       ringKey: this.bundle!.ringKey,
       entries,
       signer: this.config.relayAccount,
       certificate: this.certificate!,
-      sign: async payload => {
-        if (!(await this.checkCertificate(true))) {
-          throw new Error(`Certificate became unusable before signing: ${this.certificateReason}`);
-        }
-        return this.sign(payload, this.secrets.postingWif);
-      },
+      ringId: this.ringId,
+      sign,
       maxEntries: this.config.bulletin.maxEntries,
       maxBytes: this.config.bulletin.maxBytes
     });
@@ -700,8 +969,11 @@ export class Relay {
       payments,
       entries: entries.length,
       seq,
-      permlink: bulletinPermlink(this.bundle!.period, seq),
+      permlink: bulletinPermlink(period, seq),
+      version: 1,
       parts: bundle.parts.length,
+      shards: 0,
+      updatedShards: 0,
       certificate: this.certificateHashValue,
       operations: 1 + bundle.parts.length
     };
@@ -717,6 +989,10 @@ export class Relay {
     const counts = this.db.statusCounts(this.config.blog);
     const last = counts.lastBulletin as BulletinRow | null;
     const cached = this.db.getCertificate(this.config.blog);
+    let manifest: Record<string, unknown> | null = null;
+    if (last) {
+      try { manifest = JSON.parse(last.manifest_json) as Record<string, unknown>; } catch { manifest = null; }
+    }
     const fallbackCertificate = cached ? {
       valid: cached.valid,
       reason: cached.valid ? 'ok' : (cached.reason || 'cached-invalid'),
@@ -738,7 +1014,10 @@ export class Relay {
         seq: last.seq,
         permlink: bulletinPermlink(last.period, last.seq),
         publishedAt: last.published_at || '',
-        state: last.state
+        state: last.state,
+        version: Number(manifest?.v || 1),
+        parts: Array.isArray(manifest?.parts) ? manifest.parts.length : 0,
+        shards: Array.isArray(manifest?.shards) ? manifest.shards.length : 0
       } : null,
       pendingGrants: counts.pendingGrants,
       queuedGrants: counts.queuedGrants,

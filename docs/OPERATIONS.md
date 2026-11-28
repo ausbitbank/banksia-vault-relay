@@ -77,6 +77,19 @@ History is filtered to `transfer`, `recurrent_transfer`,
 and capped by `hive.historyPages` × `hive.historyLimit`. A page-cap stop keeps
 the cursor just above the oldest fetched row so the next cycle continues.
 
+## v2 shards and reader devices
+
+`bulletin.v2` defaults to `true`. Above `bulletin.shardThreshold` (default 300)
+active reader keys, or after the period's latest bulletin is already v2, the
+relay publishes a signed v2 sharded manifest. Unchanged shards keep their
+revision and are not re-broadcast. Set `bulletin.v2: false` to force v1 parts
+when the reader population has not adopted v2.
+
+Registered reader devices are read in batches from
+`posting_json_metadata["banksia.io"].reader.devices["<blog>"]` for active
+subscriber accounts and cached for five minutes. A payment's memo reader key is
+always included even when no registry entry exists.
+
 ## Outbox and crash recovery
 
 1. Verified payment → `grants` row (`pending`) in SQLite. `txid` is the primary

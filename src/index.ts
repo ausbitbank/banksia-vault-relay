@@ -4,6 +4,7 @@ export * from './certificate.js';
 export * from './bundle.js';
 export * from './bulletin.js';
 export * from './payments.js';
+export * from './devices.js';
 export * from './config.js';
 export * from './logger.js';
 export * from './hive.js';

@@ -42,6 +42,8 @@ export interface RelayBundlePlaintext {
   ringKey: string;
   period: string;
   createdAt: string;
+  /** Optional opaque ring identifier, matching the dashboard's vault.ringId. */
+  ringId?: string;
 }
 
 export function relayBundleAad (blog: string, relayAccount: string): string {
@@ -75,12 +77,16 @@ export function validateBundlePlaintext (value: unknown): RelayBundlePlaintext {
   if (typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt))) {
     throw new Error('The relay bundle createdAt timestamp is invalid.');
   }
+  if (value.ringId !== undefined && (typeof value.ringId !== 'string' || !value.ringId.trim())) {
+    throw new Error('The relay bundle ringId must be a non-empty string when present.');
+  }
   return {
     keyring: keyring as Record<string, string>,
     ringKid: value.ringKid,
     ringKey: value.ringKey,
     period: value.period,
-    createdAt: new Date(value.createdAt).toISOString()
+    createdAt: new Date(value.createdAt).toISOString(),
+    ...(value.ringId ? { ringId: String(value.ringId).trim() } : {})
   };
 }
 
