@@ -13,7 +13,7 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 
 export interface AdminServerOptions {
   config: RelayConfig;
-  relay: Relay;
+  relays: Relay[];
   token: string;
   logger: Logger;
 }
@@ -106,6 +106,67 @@ export function prometheusText (status: RelayStatus, uptimeSeconds: number): str
   ].join('\n');
 }
 
+export function prometheusTextRelays (statuses: RelayStatus[], uptimeSeconds: number): string {
+  if (statuses.length === 1) return prometheusText(statuses[0]!, uptimeSeconds);
+  const lines: string[] = [
+    '# HELP banksia_relay_up 1 when every relay and certificate is ready.',
+    '# TYPE banksia_relay_up gauge',
+    `banksia_relay_up ${statuses.every(status => status.ok) ? 1 : 0}`,
+    '# HELP banksia_relay_uptime_seconds Process uptime.',
+    '# TYPE banksia_relay_uptime_seconds gauge',
+    `banksia_relay_uptime_seconds ${metricNumber(uptimeSeconds)}`
+  ];
+  const gauges: Array<[string, string, (status: RelayStatus) => number | null | undefined]> = [
+    ['banksia_relay_pending_grants', 'Verified payments waiting for a bulletin.', status => status.pendingGrants],
+    ['banksia_relay_queued_grants', 'Grants in a signed but unpublished bulletin.', status => status.queuedGrants],
+    ['banksia_relay_granted_grants', 'Grants published on chain.', status => status.grantedGrants],
+    ['banksia_relay_pending_outbox', 'Bulletin comments waiting to broadcast.', status => status.pendingOutbox],
+    ['banksia_relay_errors', 'Total cycle errors since start.', status => status.errors],
+    ['banksia_relay_warnings', 'Current operational warning count.', status => status.warnings.length],
+    ['banksia_relay_bundle_current', '1 when the bundle period is current.', status => status.bundleCurrent ? 1 : 0],
+    ['banksia_relay_certificate_valid', '1 when the creator certificate verifies.', status => status.certificate.valid ? 1 : 0],
+    ['banksia_relay_last_block', 'Last observed Hive head block.', status => status.lastBlock],
+    ['banksia_relay_rc_current', 'Current relay account RC.', status => status.relayRc.rc]
+  ];
+  for (const [name, help, value] of gauges) {
+    lines.push(`# HELP ${name} ${help}`);
+    lines.push(`# TYPE ${name} gauge`);
+    for (const status of statuses) {
+      lines.push(`${name}{relay="${status.id}",blog="${status.blog}"} ${metricNumber(value(status))}`);
+    }
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+export interface MultiRelayStatus {
+  ok: boolean;
+  relays: RelayStatus[];
+  totals: {
+    pendingGrants: number;
+    queuedGrants: number;
+    grantedGrants: number;
+    pendingOutbox: number;
+    errors: number;
+    warnings: number;
+  };
+}
+
+function combinedStatus (statuses: RelayStatus[]): MultiRelayStatus {
+  return {
+    ok: statuses.every(status => status.ok),
+    relays: statuses,
+    totals: {
+      pendingGrants: statuses.reduce((sum, status) => sum + status.pendingGrants, 0),
+      queuedGrants: statuses.reduce((sum, status) => sum + status.queuedGrants, 0),
+      grantedGrants: statuses.reduce((sum, status) => sum + status.grantedGrants, 0),
+      pendingOutbox: statuses.reduce((sum, status) => sum + status.pendingOutbox, 0),
+      errors: statuses.reduce((sum, status) => sum + status.errors, 0),
+      warnings: statuses.reduce((sum, status) => sum + status.warnings.length, 0)
+    }
+  };
+}
+
 export function createAdminServer (options: AdminServerOptions): Server {
   const started = Date.now();
   return createServer((request, response) => {
@@ -120,17 +181,31 @@ export function createAdminServer (options: AdminServerOptions): Server {
       }
 
       if (url.pathname === '/health') {
-        const status = options.relay.status();
+        const statuses = options.relays.map(relay => relay.status());
+        const single = statuses.length === 1 ? statuses[0] : null;
         json(response, 200, {
-          ok: status.certificate.valid,
+          ok: statuses.every(status => status.ok),
           service: 'banksia-vault-relay',
           version: VERSION,
           uptimeSeconds: Math.floor((Date.now() - started) / 1000),
-          certificateValid: status.certificate.valid,
-          bundlePeriod: status.period,
-          bundleCurrent: status.bundleCurrent,
-          warnings: status.warnings,
-          lastBlock: status.lastBlock
+          ...(single ? {
+            relayId: single.id,
+            certificateValid: single.certificate.valid,
+            bundlePeriod: single.period,
+            bundleCurrent: single.bundleCurrent,
+            warnings: single.warnings,
+            lastBlock: single.lastBlock
+          } : {
+            relays: statuses.map(status => ({
+              id: status.id,
+              blog: status.blog,
+              relayAccount: status.relayAccount,
+              certificateValid: status.certificate.valid,
+              bundleCurrent: status.bundleCurrent,
+              warnings: status.warnings,
+              lastBlock: status.lastBlock
+            }))
+          })
         });
         return;
       }
@@ -141,11 +216,13 @@ export function createAdminServer (options: AdminServerOptions): Server {
           json(response, 401, { error: 'unauthorized' });
           return;
         }
-        const status = options.relay.status();
+        const statuses = options.relays.map(relay => relay.status());
         if (url.pathname === '/status') {
-          json(response, 200, status);
+          json(response, 200, statuses.length === 1
+            ? { ...statuses[0], relays: statuses }
+            : combinedStatus(statuses));
         } else {
-          text(response, 200, prometheusText(status, (Date.now() - started) / 1000));
+          text(response, 200, prometheusTextRelays(statuses, (Date.now() - started) / 1000));
         }
         return;
       }

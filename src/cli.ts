@@ -2,20 +2,21 @@
 // Command line entry point: init, doctor, run, status.
 
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import {
   DEFAULT_NODES,
-  loadConfigFile,
-  loadSecrets,
+  loadSuiteConfigFile,
+  loadSuiteSecrets,
   normalizeConfig,
+  normalizeSuiteConfig,
   validateAdminToken,
   type RelayConfig,
+  type RelaySuiteConfig,
   type RelaySecrets
 } from './config.js';
-import { randomBytes } from './crypto.js';
-import { openRelayBundle } from './bundle.js';
+import { createRelayBundle, openRelayBundle } from './bundle.js';
 import { RelayDatabase } from './db.js';
 import { runDoctor } from './doctor.js';
 import { HiveClient } from './hive.js';
@@ -24,8 +25,7 @@ import { Relay } from './relay.js';
 import { startAdminServer } from './server.js';
 import { publicKeyForWif } from './signing.js';
 import { VERSION } from './server.js';
-import { createRelayBundle } from './bundle.js';
-import { base64UrlEncode } from './crypto.js';
+import { base64UrlEncode, randomBytes } from './crypto.js';
 
 interface ParsedArgs {
   command: string;
@@ -78,6 +78,8 @@ function usage (): string {
 
 Usage:
   banksia-vault-relay init [options]
+  banksia-vault-relay add [options]
+  banksia-vault-relay list [--config <path>]
   banksia-vault-relay doctor [--config <path>]
   banksia-vault-relay run [--config <path>] [--dry-run]
   banksia-vault-relay status [--config <path>]
@@ -95,6 +97,14 @@ Init options:
   --admin-port <number>       admin port (default 8787)
   --admin-host <host>         admin bind host (default 127.0.0.1)
   --force                     overwrite an existing config
+
+Add options (adds a blog/relay pair to an existing setup):
+  --id <slug>                 stable relay id (default: blog slug)
+  --blog <account>            creator blog account
+  --product <author/permlink> membership product post
+  --container <permlink>      hidden grant container (default banksia-vault)
+  --relay-account <account>   dedicated relay Hive account
+  --bundle <path>             creator-exported encrypted relay bundle
 
 Secrets are read from RELAY_POSTING_WIF, RELAY_BUNDLE_PASSPHRASE and
 RELAY_ADMIN_TOKEN, or from the 0600 secret file written by init.
@@ -124,10 +134,114 @@ function token (): string {
   return base64UrlEncode(randomBytes(32));
 }
 
+function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, unknown> {
+  return {
+    v: 2,
+    dataDir: relative(baseDir, suite.dataDir) || 'data',
+    secretFile: relative(baseDir, suite.secretFile) || 'data/secrets.env',
+    hive: suite.hive,
+    bulletin: suite.bulletin,
+    admin: suite.admin,
+    dryRun: suite.dryRun,
+    relays: suite.relays.map(relay => ({
+      id: relay.id,
+      blog: relay.blog,
+      product: relay.product,
+      container: relay.container,
+      relayAccount: relay.relayAccount,
+      bundleFile: relative(baseDir, relay.bundleFile),
+      secretFile: relative(baseDir, relay.secretFile),
+      hive: relay.hive,
+      bulletin: relay.bulletin
+    }))
+  };
+}
+
+function relayId (value: string): string {
+  return String(value || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'relay';
+}
+
 function writePrivateFile (path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 });
   try { chmodSync(path, 0o600); } catch { /* best effort */ }
+}
+
+async function listCommand (args: ParsedArgs): Promise<number> {
+  const path = configPath(args);
+  const suite = loadSuiteConfigFile(path);
+  const baseDir = dirname(path);
+  process.stdout.write(`Relay suite: ${suite.relays.length} blog${suite.relays.length === 1 ? '' : 's'}\n`);
+  for (const relay of suite.relays) {
+    process.stdout.write(
+      `- ${relay.id}: @${relay.blog} -> @${relay.relayAccount} | ${relay.product} | ` +
+      `bundle ${relative(baseDir, relay.bundleFile)} | secrets ${relative(baseDir, relay.secretFile)}\n`
+    );
+  }
+  return 0;
+}
+
+async function addCommand (args: ParsedArgs): Promise<number> {
+  const target = configPath(args);
+  if (!existsSync(target)) throw new Error(`${target} does not exist; run init first.`);
+  const baseDir = dirname(target);
+  const suite = loadSuiteConfigFile(target);
+  const rl = createInterface({ input: stdin, output: stdout });
+  try {
+    const blog = (flag(args, 'blog') || await ask(rl, 'Creator blog account')).toLowerCase();
+    if (suite.relays.some(relay => relay.blog === blog)) {
+      throw new Error(`@${blog} is already configured as relay ${suite.relays.find(relay => relay.blog === blog)!.id}.`);
+    }
+    const product = flag(args, 'product') || await ask(rl, 'Membership product (author/permlink)');
+    const container = flag(args, 'container') || await ask(rl, 'Hidden grant container permlink', 'banksia-vault');
+    const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
+    const id = relayId(flag(args, 'id') || blog);
+    if (suite.relays.some(relay => relay.id === id)) throw new Error(`Relay id ${id} already exists.`);
+    const bundleSource = resolve(process.cwd(), flag(args, 'bundle') || await ask(rl, 'Encrypted relay bundle path'));
+    if (!existsSync(bundleSource)) throw new Error('The relay bundle file does not exist.');
+
+    const postingWif = await askSecret(rl, 'Relay posting WIF', String(process.env.RELAY_POSTING_WIF || ''));
+    const passphrase = await askSecret(rl, 'Relay bundle passphrase', String(process.env.RELAY_BUNDLE_PASSPHRASE || ''));
+    if (!postingWif) throw new Error('A relay posting WIF is required.');
+    if (!passphrase) throw new Error('A relay bundle passphrase is required.');
+    const opened = await openRelayBundle(readFileSync(bundleSource, 'utf8'), passphrase, {
+      blog,
+      relayAccount
+    });
+
+    const bundleTarget = join(baseDir, 'data', 'relays', id, 'bundle.json');
+    mkdirSync(dirname(bundleTarget), { recursive: true, mode: 0o700 });
+    copyFileSync(bundleSource, bundleTarget);
+    chmodSync(bundleTarget, 0o600);
+    const secretTarget = join(baseDir, 'data', 'secrets', `${id}.env`);
+    writePrivateFile(secretTarget, [
+      `# Relay ${id} secrets. Mode 0600. Never commit this file.`,
+      `RELAY_POSTING_WIF=${postingWif}`,
+      `RELAY_BUNDLE_PASSPHRASE=${passphrase}`,
+      ''
+    ].join('\n'));
+
+    const raw = suiteToRaw(suite, baseDir);
+    (raw.relays as unknown[]).push({
+      id,
+      blog,
+      product,
+      container,
+      relayAccount,
+      bundleFile: relative(baseDir, bundleTarget),
+      secretFile: relative(baseDir, secretTarget)
+    });
+    normalizeSuiteConfig(raw, baseDir); // validate before writing
+    writeFileSync(target, JSON.stringify(raw, null, 2) + '\n', { encoding: 'utf8', mode: 0o644 });
+    process.stdout.write(
+      `Added relay ${id}: @${blog} -> @${relayAccount}, period ${opened.plaintext.period}.\n` +
+      `Bundle: ${relative(baseDir, bundleTarget)}\nSecrets: ${relative(baseDir, secretTarget)}\n` +
+      'Restart the relay process to start the new blog. Run `relay doctor` first.\n'
+    );
+    return 0;
+  } finally {
+    rl.close();
+  }
 }
 
 async function initCommand (args: ParsedArgs): Promise<number> {
@@ -224,18 +338,18 @@ async function initCommand (args: ParsedArgs): Promise<number> {
   }
 }
 
-function openDatabase (config: RelayConfig): RelayDatabase {
+function openDatabase (config: Pick<RelayConfig, 'dataDir'>): RelayDatabase {
   mkdirSync(config.dataDir, { recursive: true, mode: 0o700 });
   return new RelayDatabase(join(config.dataDir, 'relay.sqlite'));
 }
 
 async function backupCommand (args: ParsedArgs): Promise<number> {
-  const config = loadConfigFile(configPath(args));
-  const source = join(config.dataDir, 'relay.sqlite');
+  const suite = loadSuiteConfigFile(configPath(args));
+  const source = join(suite.dataDir, 'relay.sqlite');
   if (!existsSync(source)) throw new Error(`The relay database does not exist yet: ${source}`);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const target = resolve(process.cwd(), flag(args, 'to') || args.positionals[0] || `relay-backup-${stamp}.sqlite`);
-  const db = openDatabase(config);
+  const db = openDatabase(suite);
   try {
     db.backupTo(target);
   } finally {
@@ -253,38 +367,66 @@ function loggerFor (secrets?: RelaySecrets, dryRun = false): Logger {
 }
 
 async function doctorCommand (args: ParsedArgs): Promise<number> {
-  const config = loadConfigFile(configPath(args));
-  const secrets = loadSecrets(config, { require: true, adminEnabled: config.admin.enabled });
-  const logger = loggerFor(secrets);
-  const hive = new HiveClient(config.hive);
-  const db = openDatabase(config);
+  const suite = loadSuiteConfigFile(configPath(args));
+  const secrets = loadSuiteSecrets(suite, { require: true });
+  const db = openDatabase(suite);
+  const multi = suite.relays.length > 1;
+  let ok = true;
   try {
-    const result = await runDoctor({ config, secrets, hive, db, logger });
-    for (const check of result.checks) {
-      const mark = check.ok ? (check.warning ? 'WARN' : ' OK ') : 'FAIL';
-      process.stdout.write(`${mark} ${check.name}: ${check.detail}\n`);
+    for (const config of suite.relays) {
+      const relaySecrets = secrets.relays.get(config.id)!;
+      const logger = loggerFor(relaySecrets, config.dryRun);
+      const hive = new HiveClient(config.hive);
+      const result = await runDoctor({ config, secrets: relaySecrets, hive, db, logger });
+      const prefix = multi ? `[${config.id}] ` : '';
+      for (const check of result.checks) {
+        const mark = check.ok ? (check.warning ? 'WARN' : ' OK ') : 'FAIL';
+        process.stdout.write(`${mark} ${prefix}${check.name}: ${check.detail}\n`);
+      }
+      process.stdout.write(`\nDoctor ${prefix}${result.ok ? 'passed' : 'failed'} ` +
+        `(${result.checks.filter(check => check.ok).length}/${result.checks.length} checks).\n`);
+      ok = ok && result.ok;
     }
-    process.stdout.write(`\nDoctor ${result.ok ? 'passed' : 'failed'} (${result.checks.filter(check => check.ok).length}/${result.checks.length} checks).\n`);
-    return result.ok ? 0 : 1;
+    return ok ? 0 : 1;
   } finally {
     db.close();
   }
 }
 
 async function statusCommand (args: ParsedArgs): Promise<number> {
-  const config = loadConfigFile(configPath(args));
-  const db = openDatabase(config);
+  const suite = loadSuiteConfigFile(configPath(args));
+  const db = openDatabase(suite);
   try {
-    const secrets = loadSecrets(config, { require: false });
-    const logger = loggerFor(secrets);
-    const relay = new Relay({
-      config,
-      secrets,
-      hive: new HiveClient(config.hive),
-      db,
-      logger
-    });
-    process.stdout.write(JSON.stringify(relay.status(), null, 2) + '\n');
+    const secrets = loadSuiteSecrets(suite, { require: false });
+    const statuses = await Promise.all(suite.relays.map(async config => {
+      const relaySecrets = secrets.relays.get(config.id)!;
+      const relay = new Relay({
+        config,
+        secrets: relaySecrets,
+        hive: new HiveClient(config.hive),
+        db,
+        logger: loggerFor(relaySecrets, config.dryRun)
+      });
+      // Best effort: show the real bundle period when the secret file is
+      // readable. Status never needs to broadcast or touch funds.
+      try { await relay.unlockBundle(); } catch { /* report locked/unknown */ }
+      return relay.status();
+    }));
+    const output = statuses.length === 1
+      ? { ...statuses[0], relays: statuses }
+      : {
+          ok: statuses.every(status => status.ok),
+          relays: statuses,
+          totals: {
+            pendingGrants: statuses.reduce((sum, status) => sum + status.pendingGrants, 0),
+            queuedGrants: statuses.reduce((sum, status) => sum + status.queuedGrants, 0),
+            grantedGrants: statuses.reduce((sum, status) => sum + status.grantedGrants, 0),
+            pendingOutbox: statuses.reduce((sum, status) => sum + status.pendingOutbox, 0),
+            errors: statuses.reduce((sum, status) => sum + status.errors, 0),
+            warnings: statuses.reduce((sum, status) => sum + status.warnings.length, 0)
+          }
+        };
+    process.stdout.write(JSON.stringify(output, null, 2) + '\n');
     return 0;
   } finally {
     db.close();
@@ -292,18 +434,30 @@ async function statusCommand (args: ParsedArgs): Promise<number> {
 }
 
 async function runCommand (args: ParsedArgs): Promise<number> {
-  const config = loadConfigFile(configPath(args));
-  if (boolFlag(args, 'dry-run')) config.dryRun = true;
-  const secrets = loadSecrets(config, { require: true, adminEnabled: config.admin.enabled });
-  const logger = loggerFor(secrets, config.dryRun);
-  const hive = new HiveClient(config.hive);
-  const db = openDatabase(config);
-  const relay = new Relay({ config, secrets, hive, db, logger });
+  const suite = loadSuiteConfigFile(configPath(args));
+  if (boolFlag(args, 'dry-run')) {
+    for (const config of suite.relays) config.dryRun = true;
+  }
+  const secrets = loadSuiteSecrets(suite, { require: true });
+  const allSecrets = [...secrets.relays.values()].flatMap(relaySecrets => [
+    relaySecrets.postingWif,
+    relaySecrets.bundlePassphrase
+  ]);
+  allSecrets.push(secrets.adminToken);
+  const logger = new Logger({ level: suite.dryRun || suite.relays.some(relay => relay.dryRun) ? 'debug' : 'info', secrets: allSecrets });
+  const db = openDatabase(suite);
+  const relays = suite.relays.map(config => new Relay({
+    config,
+    secrets: secrets.relays.get(config.id)!,
+    hive: new HiveClient(config.hive),
+    db,
+    logger
+  }));
   let server: Awaited<ReturnType<typeof startAdminServer>> | null = null;
 
   const shutdown = (signal: string): void => {
-    logger.info('Shutting down.', { signal });
-    relay.shutdown();
+    logger.info('Shutting down.', { signal, relays: relays.length });
+    for (const relay of relays) relay.shutdown();
     if (server) server.close();
     try { db.close(); } catch { /* ignore */ }
     process.exitCode = 0;
@@ -312,12 +466,17 @@ async function runCommand (args: ParsedArgs): Promise<number> {
   process.once('SIGTERM', () => { shutdown('SIGTERM'); setTimeout(() => process.exit(0), 50); });
 
   try {
-    await relay.unlockBundle();
-    if (config.admin.enabled) {
-      server = await startAdminServer({ config: config as RelayConfig, relay, token: secrets.adminToken, logger });
-      logger.info('Admin server listening.', { host: config.admin.host, port: config.admin.port });
+    await Promise.all(relays.map(relay => relay.unlockBundle()));
+    if (suite.admin.enabled) {
+      server = await startAdminServer({
+        config: suite.relays[0]!,
+        relays,
+        token: secrets.adminToken,
+        logger
+      });
+      logger.info('Admin server listening.', { host: suite.admin.host, port: suite.admin.port, relays: relays.length });
     }
-    await relay.run();
+    await Promise.all(relays.map(relay => relay.run()));
     return 0;
   } catch (error) {
     logger.error('Relay stopped with an error.', { error: (error as Error)?.message || 'unknown' });
@@ -360,6 +519,8 @@ export async function main (argv = process.argv.slice(2)): Promise<number> {
   try {
     switch (args.command) {
       case 'init': return await initCommand(args);
+      case 'add': return await addCommand(args);
+      case 'list': return await listCommand(args);
       case 'doctor': return await doctorCommand(args);
       case 'run': return await runCommand(args);
       case 'status': return await statusCommand(args);

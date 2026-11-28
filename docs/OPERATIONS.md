@@ -25,6 +25,41 @@ node dist/cli.js run
 
 Never commit these files. The WIF is the relay account's **posting** key only.
 
+## Multiple blogs / relay accounts
+
+A new setup starts with one relay. Add another blog/relay pair without rebuilding
+the database or moving existing secrets:
+
+```bash
+node dist/cli.js add \
+  --blog bob \
+  --product bob/membership \
+  --relay-account bob-relay \
+  --bundle ./bob-bundle.json
+node dist/cli.js list
+node dist/cli.js doctor
+```
+
+`add` converts the config to the v2 suite shape, writes
+`data/secrets/<id>.env` (0600), copies the bundle to
+`data/relays/<id>/bundle.json`, preserves the existing admin token, and validates
+the whole config. Restart `run` to start the new blog. Existing relays keep
+running from the same SQLite file; all tables are keyed by blog.
+
+The v2 shape is documented in `relay.config.multi.example.json`. Each relay can
+override `hive` or `bulletin`; otherwise it inherits the suite settings. In a
+multi-relay suite, posting WIFs and bundle passphrases are read from the
+per-relay secret files (not the generic environment variables). The suite-level
+`secretFile` supplies `RELAY_ADMIN_TOKEN`.
+
+`/status` returns a combined object for multiple relays:
+
+```json
+{ "ok": true, "relays": [ ... ], "totals": { "pendingGrants": 2, ... } }
+```
+
+`/health` returns `ok: true` only when every configured relay is ready.
+
 ## Docker
 
 ```bash

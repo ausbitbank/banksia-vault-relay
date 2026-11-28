@@ -75,6 +75,7 @@ export interface RelayDependencies {
 
 export interface RelayStatus {
   ok: boolean;
+  id: string;
   blog: string;
   relayAccount: string;
   period: string;
@@ -433,7 +434,7 @@ export class Relay {
           known.add(payment.txid);
           inserted++;
           this.lastPaymentAt = new Date(payment.timestamp).toISOString();
-          this.db.setMeta('lastPaymentAt', this.lastPaymentAt);
+          this.db.setMeta(`lastPaymentAt:${this.config.blog}`, this.lastPaymentAt);
           this.logger.info('Verified payment queued.', { txid: payment.txid, type: payment.type, expires });
         }
       }
@@ -461,7 +462,7 @@ export class Relay {
     }
 
     this.lastPollAt = new Date(this.clock.now()).toISOString();
-    this.db.setMeta('lastPollAt', this.lastPollAt);
+    this.db.setMeta(`lastPollAt:${this.config.blog}`, this.lastPollAt);
     return { inserted, scanned, truncated: !complete };
   }
 
@@ -1038,6 +1039,7 @@ export class Relay {
     if (counts.pendingOutbox > 0) warnings.push('outbox-pending');
     return {
       ok: certificateValid && bundleCurrent,
+      id: this.config.id,
       blog: this.config.blog,
       relayAccount: this.config.relayAccount,
       period: this.bundle?.period || '',
@@ -1045,7 +1047,7 @@ export class Relay {
       relayPublicKey: this.relayPublicKey,
       certificate: this.certificateCheckedAt ? this.certificateState : fallbackCertificate,
       lastBlock: this.lastBlock || Number(this.db.getMeta('lastBlock') || 0),
-      lastPaymentAt: this.lastPaymentAt || this.db.getMeta('lastPaymentAt') || '',
+      lastPaymentAt: this.lastPaymentAt || this.db.getMeta(`lastPaymentAt:${this.config.blog}`) || this.db.getMeta('lastPaymentAt') || '',
       lastBulletin: last ? {
         seq: last.seq,
         permlink: bulletinPermlink(last.period, last.seq),
@@ -1066,7 +1068,7 @@ export class Relay {
       relayRc: this.relayRc,
       dryRun: this.config.dryRun,
       startedAt: this.startedAt,
-      lastPollAt: this.lastPollAt || this.db.getMeta('lastPollAt') || ''
+      lastPollAt: this.lastPollAt || this.db.getMeta(`lastPollAt:${this.config.blog}`) || this.db.getMeta('lastPollAt') || ''
     };
   }
 

@@ -1,12 +1,16 @@
-import { chmodSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PrivateKey } from 'hive-tx';
 import { describe, expect, it } from 'vitest';
 import {
   createRelayBundle,
   loadConfigFile,
+  loadSuiteConfigFile,
+  loadSuiteSecrets,
   normalizeConfig,
+  normalizeSuiteConfig,
   openRelayBundle,
   parseDotEnv,
   RelayDatabase,
@@ -164,6 +168,61 @@ describe('config and secrets', () => {
     expect(config.bundleFile).toBe(join(dir, 'data/relay-bundle.json'));
     expect(config.dataDir).toBe(join(dir, 'data'));
     expect(config.secretFile).toBe(join(dir, 'data/secrets.env'));
+  });
+
+  it('normalizes a v2 multi-relay suite and rejects duplicate blogs', () => {
+    const raw = {
+      v: 2,
+      dataDir: 'data',
+      secretFile: 'data/secrets.env',
+      hive: { nodes: ['https://api.hive.blog'] },
+      relays: [
+        { id: 'alice', blog: 'alice', product: 'alice/membership', relayAccount: 'alice-relay' },
+        { id: 'bob', blog: 'bob', product: 'bob/membership', relayAccount: 'bob-relay' }
+      ]
+    };
+    const suite = normalizeSuiteConfig(raw, '/srv/relay');
+    expect(suite.relays).toHaveLength(2);
+    expect(suite.relays.map(relay => relay.id)).toEqual(['alice', 'bob']);
+    expect(suite.relays[0]!.bundleFile).toBe('/srv/relay/data/relays/alice/bundle.json');
+    expect(suite.relays[0]!.secretFile).toBe('/srv/relay/data/secrets/alice.env');
+    expect(() => normalizeSuiteConfig({ ...raw, relays: [raw.relays[0], raw.relays[0]] }, '/srv/relay'))
+      .toThrow(/Duplicate relay id/);
+    expect(() => normalizeSuiteConfig({
+      ...raw,
+      relays: [raw.relays[0], { ...raw.relays[1], id: 'other', blog: 'alice', product: 'alice/membership' }]
+    }, '/srv/relay')).toThrow(/Duplicate blog/);
+  });
+
+  it('loads per-relay secrets for a multi-relay suite', () => {
+    const dir = tempDir();
+    const suiteFile = join(dir, 'relay.config.json');
+    const suiteSecret = join(dir, 'data', 'secrets.env');
+    const relaySecret = join(dir, 'data', 'secrets', 'alice.env');
+    writeFileSync(suiteFile, JSON.stringify({
+      v: 2,
+      dataDir: 'data',
+      secretFile: 'data/secrets.env',
+      hive: { nodes: ['https://api.hive.blog'] },
+      relays: [{
+        id: 'alice',
+        blog: 'alice',
+        product: 'alice/membership',
+        relayAccount: 'alice-relay',
+        secretFile: 'data/secrets/alice.env'
+      }]
+    }), { mode: 0o644 });
+    mkdirSync(join(dir, 'data', 'secrets'), { recursive: true });
+    writeFileSync(suiteSecret, `RELAY_ADMIN_TOKEN=${'T'.repeat(32)}\n`, { mode: 0o600 });
+    writeFileSync(relaySecret,
+      `RELAY_POSTING_WIF=${PrivateKey.randomKey().toString()}\nRELAY_BUNDLE_PASSPHRASE=test-passphrase\n`,
+      { mode: 0o600 });
+    chmodSync(suiteSecret, 0o600);
+    chmodSync(relaySecret, 0o600);
+    const suite = loadSuiteConfigFile(suiteFile);
+    const secrets = loadSuiteSecrets(suite, { require: true, env: {} });
+    expect(secrets.adminToken).toBe('T'.repeat(32));
+    expect(secrets.relays.get('alice')?.bundlePassphrase).toBe('test-passphrase');
   });
 
   it('parses dotenv and enforces 0600 secret-file permissions', () => {

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { normalizeConfig, type RelayConfig } from '../src/config.js';
 import { Logger } from '../src/logger.js';
-import { createAdminServer, prometheusText, type AdminServerOptions } from '../src/server.js';
+import { createAdminServer, prometheusText, prometheusTextRelays, type AdminServerOptions } from '../src/server.js';
 import type { Relay, RelayStatus } from '../src/relay.js';
 import type { Server } from 'node:http';
 
@@ -9,6 +9,7 @@ const TOKEN = 'A'.repeat(32);
 
 const status: RelayStatus = {
   ok: true,
+  id: 'alice',
   blog: 'alice',
   relayAccount: 'alice-relay',
   period: '2026-11',
@@ -41,6 +42,7 @@ const status: RelayStatus = {
 let server: Server;
 let base = '';
 let config: RelayConfig;
+const relayMock = { status: () => status } as unknown as Relay;
 
 beforeAll(async () => {
   config = normalizeConfig({
@@ -50,10 +52,9 @@ beforeAll(async () => {
     relayAccount: 'alice-relay',
     hive: { nodes: ['https://api.hive.blog'] }
   }, '/tmp');
-  const relay = { status: () => status } as unknown as Relay;
   const options: AdminServerOptions = {
     config,
-    relay,
+    relays: [relayMock],
     token: TOKEN,
     logger: new Logger({ level: 'error', sink: () => {} })
   };
@@ -108,5 +109,33 @@ describe('admin HTTP surface', () => {
     const text = prometheusText(status, 12);
     expect(text).toContain('banksia_relay_up 1');
     expect(text).toContain('banksia_relay_uptime_seconds 12');
+  });
+
+  it('aggregates multiple relays for health, status and metrics', async () => {
+    const second = { ...status, id: 'bob', blog: 'bob', relayAccount: 'bob-relay', pendingGrants: 1 };
+    const secondServer = createAdminServer({
+      config,
+      relays: [relayMock, { status: () => second } as unknown as Relay],
+      token: TOKEN,
+      logger: new Logger({ level: 'error', sink: () => {} })
+    });
+    await new Promise<void>(resolve => secondServer.listen(0, '127.0.0.1', () => resolve()));
+    const address = secondServer.address();
+    if (!address || typeof address === 'string') throw new Error('no address');
+    const url = `http://127.0.0.1:${address.port}`;
+    try {
+      const health = await fetch(url + '/health').then(response => response.json()) as { relays: unknown[] };
+      expect(health.relays).toHaveLength(2);
+      const combined = await fetch(url + '/status', { headers: { authorization: `Bearer ${TOKEN}` } })
+        .then(response => response.json()) as { relays: unknown[]; totals: { pendingGrants: number } };
+      expect(combined.relays).toHaveLength(2);
+      expect(combined.totals.pendingGrants).toBe(3);
+      const metrics = await fetch(url + '/metrics', { headers: { authorization: `Bearer ${TOKEN}` } }).then(response => response.text());
+      expect(metrics).toContain('relay="alice"');
+      expect(metrics).toContain('relay="bob"');
+    } finally {
+      await new Promise<void>(resolve => secondServer.close(() => resolve()));
+    }
+    expect(prometheusTextRelays([status, second], 1)).toContain('banksia_relay_up 1');
   });
 });

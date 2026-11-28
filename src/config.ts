@@ -23,6 +23,7 @@ export interface HiveNodesConfig {
 
 export interface RelayConfig {
   v: 1;
+  id: string;
   blog: string;
   product: string;
   container: string;
@@ -34,6 +35,22 @@ export interface RelayConfig {
   bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number; v2: boolean; shardThreshold: number };
   admin: { host: string; port: number; enabled: boolean };
   dryRun: boolean;
+}
+
+export interface RelaySuiteConfig {
+  v: 2;
+  dataDir: string;
+  secretFile: string;
+  hive: HiveNodesConfig;
+  bulletin: RelayConfig['bulletin'];
+  admin: RelayConfig['admin'];
+  dryRun: boolean;
+  relays: RelayConfig[];
+}
+
+export interface RelaySuiteSecrets {
+  adminToken: string;
+  relays: Map<string, RelaySecrets>;
 }
 
 export interface RelaySecrets {
@@ -53,6 +70,7 @@ const WIF_RE = /^5[HJK][1-9A-HJ-NP-Za-km-z]{49}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,255}$/;
+const RELAY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
 function positiveInt (value: unknown, fallback: number, min: number, max: number): number {
   const number = Number(value);
@@ -89,6 +107,8 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
   if (!isPlainObject(raw)) throw new Error('The relay config must be a JSON object.');
   if (raw.v !== 1) throw new Error('Unsupported relay config version.');
   const blog = String(raw.blog || '').trim().toLowerCase();
+  const id = String(raw.id || blog).trim().toLowerCase();
+  if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, _ or -.');
   if (!HIVE_ACCOUNT_RE.test(blog)) throw new Error('blog must be a valid Hive account.');
   const relayAccount = String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase();
   if (!HIVE_ACCOUNT_RE.test(relayAccount)) throw new Error('relayAccount must be a valid Hive account.');
@@ -120,6 +140,7 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
 
   return {
     v: 1,
+    id,
     blog,
     product: `${productRef.author}/${productRef.permlink}`,
     container,
@@ -153,6 +174,66 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
   };
 }
 
+/** Normalize a v1 single-relay config or a v2 multi-relay suite. */
+export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): RelaySuiteConfig {
+  if (!isPlainObject(raw)) throw new Error('The relay config must be a JSON object.');
+  if (raw.v === 1) {
+    const relay = normalizeConfig(raw, baseDir);
+    return {
+      v: 2,
+      dataDir: relay.dataDir,
+      secretFile: relay.secretFile,
+      hive: relay.hive,
+      bulletin: relay.bulletin,
+      admin: relay.admin,
+      dryRun: relay.dryRun,
+      relays: [relay]
+    };
+  }
+  if (raw.v !== 2) throw new Error('Unsupported relay config version.');
+  if (!Array.isArray(raw.relays) || raw.relays.length === 0) {
+    throw new Error('relays must contain at least one relay entry.');
+  }
+  const relays: RelayConfig[] = [];
+  const ids = new Set<string>();
+  const blogs = new Set<string>();
+  for (const entry of raw.relays) {
+    if (!isPlainObject(entry)) throw new Error('Every relays[] entry must be an object.');
+    const id = String(entry.id || entry.blog || '').trim().toLowerCase();
+    if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, _ or -.');
+    if (ids.has(id)) throw new Error(`Duplicate relay id: ${id}`);
+    const merged = {
+      ...raw,
+      ...entry,
+      v: 1,
+      id,
+      dataDir: raw.dataDir,
+      admin: raw.admin,
+      dryRun: raw.dryRun,
+      hive: entry.hive ?? raw.hive,
+      bulletin: entry.bulletin ?? raw.bulletin,
+      secretFile: entry.secretFile || `data/secrets/${id}.env`,
+      bundleFile: entry.bundleFile || `data/relays/${id}/bundle.json`
+    };
+    const relay = normalizeConfig(merged, baseDir);
+    if (blogs.has(relay.blog)) throw new Error(`Duplicate blog in relays: ${relay.blog}`);
+    blogs.add(relay.blog);
+    ids.add(relay.id);
+    relays.push(relay);
+  }
+  const first = relays[0]!;
+  return {
+    v: 2,
+    dataDir: first.dataDir,
+    secretFile: resolve(baseDir, stringValue(raw.secretFile, './data/secrets.env')),
+    hive: first.hive,
+    bulletin: first.bulletin,
+    admin: first.admin,
+    dryRun: first.dryRun,
+    relays
+  };
+}
+
 export function loadConfigFile (path: string): RelayConfig {
   let raw: unknown;
   try {
@@ -161,6 +242,16 @@ export function loadConfigFile (path: string): RelayConfig {
     throw new Error(`The relay config could not be read: ${(error as Error).message}`);
   }
   return normalizeConfig(raw, dirname(path));
+}
+
+export function loadSuiteConfigFile (path: string): RelaySuiteConfig {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    throw new Error(`The relay config could not be read: ${(error as Error).message}`);
+  }
+  return normalizeSuiteConfig(raw, dirname(path));
 }
 
 export function parseDotEnv (text: string): Record<string, string> {
@@ -233,6 +324,38 @@ export function hasRequiredSecrets (secrets: RelaySecrets, adminEnabled = true):
 
 export function validateAdminToken (token: string): boolean {
   return TOKEN_RE.test(String(token || '').trim());
+}
+
+/** Load the shared admin token plus one secret set per relay. */
+export function loadSuiteSecrets (suite: RelaySuiteConfig, options: LoadSecretsOptions = {}): RelaySuiteSecrets {
+  const env = options.env ?? process.env;
+  const suiteSecrets = loadSecrets({ secretFile: suite.secretFile }, {
+    env,
+    require: false,
+    adminEnabled: false
+  });
+  const multi = suite.relays.length > 1;
+  const relays = new Map<string, RelaySecrets>();
+  for (const relay of suite.relays) {
+    // Generic process env can only unambiguously serve a single relay; a suite
+    // reads each relay's own 0600 secret file instead.
+    const relaySecrets = loadSecrets(relay, {
+      env: multi ? {} : env,
+      require: options.require,
+      adminEnabled: false
+    });
+    relays.set(relay.id, { ...relaySecrets, adminToken: suiteSecrets.adminToken });
+  }
+  if (options.require) {
+    if (suite.admin.enabled && !TOKEN_RE.test(suiteSecrets.adminToken)) {
+      throw new Error('RELAY_ADMIN_TOKEN is missing or too short.');
+    }
+    for (const [id, secrets] of relays) {
+      if (!WIF_RE.test(secrets.postingWif)) throw new Error(`Relay ${id}: RELAY_POSTING_WIF is missing or not a WIF.`);
+      if (!secrets.bundlePassphrase) throw new Error(`Relay ${id}: RELAY_BUNDLE_PASSPHRASE is missing.`);
+    }
+  }
+  return { adminToken: suiteSecrets.adminToken, relays };
 }
 
 export { MAINNET_CHAIN_ID, WIF_RE, TOKEN_RE };

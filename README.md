@@ -33,6 +33,12 @@ node dist/cli.js init
 node dist/cli.js doctor
 node dist/cli.js run --dry-run      # one sample cycle: no DB write, no broadcast
 node dist/cli.js run
+
+# Add another blog/relay pair to the same setup at any time:
+node dist/cli.js add --blog bob --product bob/membership --relay-account bob-relay --bundle ./bob-bundle.json
+node dist/cli.js list
+node dist/cli.js doctor
+
 ```
 
 `init` creates `relay.config.json`, `data/relay-bundle.json` and a 0600
@@ -79,7 +85,9 @@ chmod 644 relay.config.json
 | --- | --- |
 | `init` | interactive/flag setup, imports the encrypted bundle, writes 0600 secrets |
 | `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, product, container, no-broadcast sample bulletin |
-| `run` | run the poll/issue loop and admin server; `--dry-run` writes/broadcasts nothing |
+| `run` | run all configured blogs plus one admin server; `--dry-run` writes/broadcasts nothing |
+| `add` | add a blog/relay account to an existing setup, create its secret file and import its bundle |
+| `list` | list configured blog/relay pairs and their bundle/secret files |
 | `status` | print the status JSON from SQLite |
 | `backup` | consistent online SQLite backup (`--to <path>`), mode 0600, never overwrites |
 
