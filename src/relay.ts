@@ -78,6 +78,7 @@ export interface RelayStatus {
   blog: string;
   relayAccount: string;
   period: string;
+  bundleCurrent: boolean;
   relayPublicKey: string;
   certificate: { valid: boolean; reason: string; hash: string; notAfter: string; checkedAt: string };
   lastBlock: number;
@@ -250,6 +251,10 @@ export class Relay {
       this.setCertificateFailure('check-failed', null);
       return false;
     }
+  }
+
+  private bundleIsCurrent (): boolean {
+    return Boolean(this.bundle && this.bundle.period === currentPeriod(this.clock.now()));
   }
 
   private setCertificateFailure (reason: string, cert: RelayCertificate | null, hash = ''): void {
@@ -616,6 +621,7 @@ export class Relay {
     updatedShards?: number;
   }> {
     if (!this.bundle) throw new Error('The relay bundle is locked.');
+    if (!this.bundleIsCurrent()) return { issued: false };
     if (this.db.unfinishedBulletin(this.config.blog)) return { issued: false };
     const pending = this.db.pendingGrants(this.config.blog);
     if (!pending.length) return { issued: false };
@@ -838,6 +844,17 @@ export class Relay {
     await this.refreshHead();
     await this.checkCertificate();
     await this.reconcile();
+    if (!this.bundleIsCurrent()) {
+      this.logger.warn('Relay bundle period is stale; payments and issuance are paused.', {
+        bundlePeriod: this.bundle?.period || '',
+        currentPeriod: currentPeriod(this.clock.now())
+      });
+      this.lastPollAt = new Date(this.clock.now()).toISOString();
+      return {
+        payment: { inserted: 0, scanned: 0, truncated: false },
+        issue: { issued: false }
+      };
+    }
     const payment = await this.pollPayments();
     const issue = await this.issuePending();
     await this.refreshRelayRc();
@@ -862,6 +879,9 @@ export class Relay {
     operations: number;
   }> {
     if (!this.bundle) await this.unlockBundle();
+    if (!this.bundleIsCurrent()) {
+      throw new Error(`The relay bundle period ${this.bundle?.period || '?'} is not the current UTC month.`);
+    }
     await this.refreshHead();
     const plan = await this.getPlan(true);
     if (!(await this.checkCertificate(true))) throw new Error(`Certificate is not usable: ${this.certificateReason}`);
@@ -1002,10 +1022,12 @@ export class Relay {
       checkedAt: cached.checkedAt
     } : this.certificateState;
     return {
-      ok: (this.certificateReason === 'ok') || (!this.certificateCheckedAt && Boolean(cached?.valid)),
+      ok: ((this.certificateReason === 'ok') || (!this.certificateCheckedAt && Boolean(cached?.valid))) &&
+        this.bundleIsCurrent(),
       blog: this.config.blog,
       relayAccount: this.config.relayAccount,
       period: this.bundle?.period || '',
+      bundleCurrent: this.bundleIsCurrent(),
       relayPublicKey: this.relayPublicKey,
       certificate: this.certificateCheckedAt ? this.certificateState : fallbackCertificate,
       lastBlock: this.lastBlock || Number(this.db.getMeta('lastBlock') || 0),

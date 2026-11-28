@@ -39,6 +39,10 @@ node dist/cli.js run
 `data/secrets.env` containing the relay posting WIF, bundle passphrase and admin
 token. Never commit them.
 
+The bundle is period-specific. At the start of a new month, export a fresh bundle
+from the dashboard; `run` pauses and `/health` turns unhealthy while the bundle
+period is stale.
+
 Admin (loopback by default):
 
 ```bash

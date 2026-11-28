@@ -99,7 +99,7 @@ class MockHive {
   }
 }
 
-async function setup (options: { failOnce?: boolean } = {}): Promise<{
+async function setup (options: { failOnce?: boolean; period?: string } = {}): Promise<{
   relay: Relay;
   db: RelayDatabase;
   hive: MockHive;
@@ -110,7 +110,7 @@ async function setup (options: { failOnce?: boolean } = {}): Promise<{
   bundleText: string;
 }> {
   const fixture = await makeCertificate();
-  const period = new Date().toISOString().slice(0, 7);
+  const period = options.period || new Date().toISOString().slice(0, 7);
   const plaintext = {
     keyring: { [period]: base64UrlEncode(randomBytes(32)) },
     ringKid: period,
@@ -268,6 +268,16 @@ describe('mocked Hive integration', () => {
     const confirmed = await relay.cycle();
     expect(confirmed.payment.inserted).toBe(1);
     expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('pauses payments and issuance when the bundle period is stale', async () => {
+    const { relay, db, hive } = await setup({ period: '2026-10' });
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(0);
+    expect(result.issue.issued).toBe(false);
+    expect(hive.broadcasts).toHaveLength(0);
+    expect(db.pendingGrants(BLOG)).toHaveLength(0);
+    expect(relay.status()).toMatchObject({ ok: false, bundleCurrent: false, period: '2026-10' });
   });
 
   it('rejects a payment with the wrong amount and issues nothing', async () => {

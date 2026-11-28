@@ -12,6 +12,7 @@ const status: RelayStatus = {
   blog: 'alice',
   relayAccount: 'alice-relay',
   period: '2026-11',
+  bundleCurrent: true,
   relayPublicKey: 'STM1111111111111111111111111111111111111111',
   certificate: {
     valid: true,
@@ -73,6 +74,7 @@ describe('admin HTTP surface', () => {
     const body = await response.json() as Record<string, unknown>;
     expect(body.ok).toBe(true);
     expect(body.service).toBe('banksia-vault-relay');
+    expect(body.bundleCurrent).toBe(true);
     expect(response.headers.get('content-security-policy')).toContain("default-src 'none'");
     expect(response.headers.get('x-frame-options')).toBe('DENY');
   });

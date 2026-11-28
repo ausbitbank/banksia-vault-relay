@@ -121,6 +121,8 @@ export function createAdminServer (options: AdminServerOptions): Server {
           version: VERSION,
           uptimeSeconds: Math.floor((Date.now() - started) / 1000),
           certificateValid: status.certificate.valid,
+          bundlePeriod: status.period,
+          bundleCurrent: status.bundleCurrent,
           lastBlock: status.lastBlock
         });
         return;

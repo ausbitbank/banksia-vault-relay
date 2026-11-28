@@ -102,6 +102,14 @@ always included even when no registry entry exists.
    after every outbox row is done.
 4. On startup the relay reconciles the unfinished bulletin before polling again.
 
+## Stale bundle period
+
+The relay bundle carries one period/ring key. If the bundle period is not the
+current UTC month, `run` pauses payment ingestion and issuance, `/health` reports
+`ok: false` with `bundleCurrent: false`, and `doctor` fails the `bundle-period`
+check. Export a fresh bundle from the dashboard and restart/import it. This
+prevents grants being queued against an old period when a new month starts.
+
 ## Certificate checks
 
 Every cycle and before every issuance the relay reads the creator account,
@@ -114,7 +122,8 @@ grants immediately. Existing bulletins remain on chain but readers hide them.
 `relay status` prints the same object as `GET /status`. Useful fields:
 
 - `certificate.valid`, `certificate.reason`, `certificate.notAfter`
-- `lastBlock`, `lastPaymentAt`, `lastBulletin`
+- `period`, `bundleCurrent`, `lastBlock`, `lastPaymentAt`, `lastBulletin`
+- `lastBulletin.version`, `.parts`, `.shards`
 - `pendingGrants`, `queuedGrants`, `grantedGrants`, `pendingOutbox`
 - `errors`, `lastError`, `relayRc`
 - `dryRun`, `startedAt`, `lastPollAt`
