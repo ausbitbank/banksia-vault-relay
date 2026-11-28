@@ -121,7 +121,9 @@ the period is already `v: 2`, the relay publishes a sharded manifest:
   changed shard.
 - `ringId` is the bundle's optional opaque id, falling back to
   `sha256(ringKey)`. It is used only to decide whether previously wrapped
-  entries can be reused; readers ignore it.
+  entries can be reused; readers ignore it. The dashboard exports
+  `vault.ringId` when available, so switching between dashboard and relay
+  issuers keeps shard revisions stable.
 - Set `bulletin.v2` to `false` to force the v1 part format for older readers.
 
 ### 3.2 Reader devices

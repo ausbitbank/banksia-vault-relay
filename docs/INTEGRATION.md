@@ -36,9 +36,12 @@ immediate for readers and the relay stops at its next certificate check.
 ## Bundle export
 
 With the vault unlocked, the dashboard calls `createRelayBundle` with the
-current `keyring`, `ringKey`, `ringKid` and `period`, plus an operator-chosen
-12+ character passphrase. It downloads `banksia-relay-<blog>-<period>.json`.
-The passphrase is never included and is not stored.
+current `keyring`, `ringKey`, `ringKid`, `period` and `ringId`, plus an
+operator-chosen 12+ character passphrase. It downloads
+`banksia-relay-<blog>-<period>.json`. `ringId` lets the relay reuse existing
+wrapped entries and shard revisions when issuers switch; the relay falls back to
+a hash of `ringKey` for older bundles. The passphrase is never included and is
+not stored.
 
 ## Reader verification
 
