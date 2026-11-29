@@ -50,6 +50,6 @@
     }
   ],
   "portal": "https://relay.example.com",
-  "statusPublishMs": 21600000,
-  "relayAccount": "ausbit-relay"
+  "relayAccount": "ausbit-relay",
+  "statusCheckMs": 900000
 }

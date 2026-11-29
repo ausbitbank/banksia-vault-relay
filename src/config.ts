@@ -47,8 +47,8 @@ export interface RelaySuiteConfig {
   admin: RelayConfig['admin'];
   dryRun: boolean;
   portal: string;
-  /** How often the relay rewrites its public status metadata. 0 disables it. */
-  statusPublishMs: number;
+  /** How often the relay re-checks HP/RC and publishes a changed status. 0 disables it. */
+  statusCheckMs: number;
   /** Relay account for an empty managed suite, before the first tenant. */
   relayAccount: string;
   relays: RelayConfig[];
@@ -78,11 +78,11 @@ const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,255}$/;
 const RELAY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-const DEFAULT_STATUS_PUBLISH_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_STATUS_CHECK_MS = 15 * 60 * 1000;
 
-function statusPublishInterval (value: unknown): number {
+function statusCheckInterval (value: unknown): number {
   if (Number(value) === 0) return 0;
-  return positiveInt(value, DEFAULT_STATUS_PUBLISH_MS, 15 * 60 * 1000, 24 * 60 * 60 * 1000);
+  return positiveInt(value, DEFAULT_STATUS_CHECK_MS, 60 * 1000, 60 * 60 * 1000);
 }
 
 function positiveInt (value: unknown, fallback: number, min: number, max: number): number {
@@ -216,7 +216,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       admin: relay.admin,
       dryRun: relay.dryRun,
       portal: relay.portal,
-      statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+      statusCheckMs: statusCheckInterval(raw.statusCheckMs ?? raw.statusPublishMs),
       relayAccount: relay.relayAccount,
       relays: [relay]
     };
@@ -280,7 +280,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       admin: defaults.admin,
       dryRun: defaults.dryRun,
       portal: validPortal(raw.portal),
-      statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+      statusCheckMs: statusCheckInterval(raw.statusCheckMs ?? raw.statusPublishMs),
       relayAccount: HIVE_ACCOUNT_RE.test(String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase())
         ? String(raw.relayAccount || raw.relay_account).trim().toLowerCase()
         : '',
@@ -297,7 +297,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     admin: first.admin,
     dryRun: first.dryRun,
     portal: validPortal(raw.portal) || first.portal,
-    statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+    statusCheckMs: statusCheckInterval(raw.statusCheckMs ?? raw.statusPublishMs),
     relayAccount: first.relayAccount,
     relays
   };

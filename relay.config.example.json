@@ -35,5 +35,5 @@
   },
   "dryRun": false,
   "portal": "https://relay.example.com",
-  "statusPublishMs": 21600000
+  "statusCheckMs": 900000
 }

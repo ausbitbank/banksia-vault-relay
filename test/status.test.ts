@@ -3,7 +3,7 @@ import {
   buildStatusPayload,
   estimateCapacity,
   hpFromAccount,
-  publishStatus
+  publishStatusIfChanged
 } from '../src/status.js';
 
 describe('relay account status metadata', () => {
@@ -22,12 +22,6 @@ describe('relay account status metadata', () => {
     expect(large.max_tenants).toBeGreaterThan(small.max_tenants);
     expect(small.max_tenants).toBeGreaterThan(0);
     expect(small.rc_per_day).toBe(Math.round(85_000_000_000 / 5));
-  });
-
-  it('reserves RC for the status heartbeat', () => {
-    const fast = estimateCapacity({ hp: 100, maxRc: 160_000_000_000, statusPublishMs: 15 * 60 * 1000 });
-    const slow = estimateCapacity({ hp: 100, maxRc: 160_000_000_000, statusPublishMs: 6 * 60 * 60 * 1000 });
-    expect(slow.max_tenants).toBeGreaterThan(fast.max_tenants);
   });
 
   it('writes the snapshot under banksia.io.vault_relay and keeps other keys', async () => {
@@ -50,7 +44,8 @@ describe('relay account status metadata', () => {
       relays: [],
       startedAt: Date.now() - 60_000
     });
-    await publishStatus({ hive: hive as never, account: 'ausbit-relay', wif: '5H-test', status });
+    const result = await publishStatusIfChanged({ hive: hive as never, account: 'ausbit-relay', wif: '5H-test', status });
+    expect(result.published).toBe(true);
     expect(broadcast).toHaveBeenCalledTimes(1);
     const [operations, wif] = broadcast.mock.calls[0]!;
     expect(wif).toBe('5H-test');
@@ -66,5 +61,37 @@ describe('relay account status metadata', () => {
       portal: 'https://relay.ausbit.dev',
       tenants: 3
     });
+  });
+
+  it('skips the broadcast when the meaningful state is unchanged', async () => {
+    const status = buildStatusPayload({
+      relayAccount: 'ausbit-relay',
+      portal: 'https://relay.ausbit.dev',
+      tenants: 2,
+      capacity: estimateCapacity({ hp: 50, maxRc: 85_000_000_000 }),
+      relays: [],
+      startedAt: Date.parse('2026-11-29T00:00:00.000Z')
+    });
+    const stored = {
+      ...status,
+      updated_at: '2026-11-29T01:00:00.000Z',
+      uptime_seconds: 3600
+    };
+    const broadcast = vi.fn(async () => ({}));
+    const hive = {
+      getAccount: async () => ({
+        name: 'ausbit-relay',
+        posting_json_metadata: JSON.stringify({ 'banksia.io': { vault_relay: stored } })
+      }),
+      broadcastOperations: broadcast
+    };
+    const result = await publishStatusIfChanged({
+      hive: hive as never,
+      account: 'ausbit-relay',
+      wif: '5H-test',
+      status: { ...status, updated_at: '2026-11-29T02:00:00.000Z', uptime_seconds: 7200 }
+    });
+    expect(result).toEqual({ published: false, reason: 'unchanged' });
+    expect(broadcast).not.toHaveBeenCalled();
   });
 });

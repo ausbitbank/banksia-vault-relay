@@ -11,7 +11,7 @@ export const RC_REGEN_DAYS = 5;
 export const DEFAULT_COMMENT_COST = 1_150_000_000;
 export const BULLETIN_OVERHEAD = 1.4;
 export const SAFETY_FACTOR = 1.5;
-export const DEFAULT_STATUS_PUBLISH_MS = 6 * 60 * 60 * 1000;
+export const DEFAULT_STATUS_CHECK_MS = 15 * 60 * 1000;
 
 export interface RelayAccountStatus {
   v: 1;
@@ -81,7 +81,6 @@ export function estimateCapacity ({
   maxRc = 0,
   commentCost = DEFAULT_COMMENT_COST,
   shards = 1,
-  statusPublishMs = DEFAULT_STATUS_PUBLISH_MS,
   safety = SAFETY_FACTOR,
   bulletinsPerTenantPerDay = 1
 }: {
@@ -89,15 +88,14 @@ export function estimateCapacity ({
   maxRc?: number;
   commentCost?: number;
   shards?: number;
-  statusPublishMs?: number;
   safety?: number;
   bulletinsPerTenantPerDay?: number;
 }): RelayAccountStatus['capacity'] {
   const sustainable = Math.max(0, maxRc) / RC_REGEN_DAYS;
   const perBulletin = Math.max(1, commentCost) * (1 + Math.max(0, shards) + BULLETIN_OVERHEAD);
-  const heartbeatCost = Math.max(1, commentCost) *
-    Math.max(0, 86_400_000 / Math.max(900_000, statusPublishMs));
-  const budget = Math.max(0, sustainable - heartbeatCost);
+  // Status writes are event-driven; reserve one per day for the expected churn.
+  const statusCost = Math.max(1, commentCost);
+  const budget = Math.max(0, sustainable - statusCost);
   const perTenant = Math.max(1, perBulletin) * Math.max(1, bulletinsPerTenantPerDay) * Math.max(1, safety);
   return {
     max_tenants: Math.floor(budget / perTenant),
@@ -111,7 +109,7 @@ export function estimateCapacity ({
 export async function readRelayCapacity (
   hive: HiveClient,
   account: string,
-  options: { statusPublishMs?: number; shards?: number } = {}
+  options: { shards?: number } = {}
 ): Promise<RelayAccountStatus['capacity']> {
   const [rows, globals, stats] = await Promise.all([
     hive.getAccounts([account]),
@@ -126,8 +124,7 @@ export async function readRelayCapacity (
     hp: hpFromAccount(row as Record<string, unknown>, globals),
     maxRc: numeric(rcRow.max_rc),
     commentCost,
-    shards: options.shards ?? 1,
-    statusPublishMs: options.statusPublishMs ?? DEFAULT_STATUS_PUBLISH_MS
+    shards: options.shards ?? 1
   });
 }
 
@@ -163,12 +160,53 @@ export function buildStatusPayload ({
   };
 }
 
+/** Read the snapshot from an account row, or null when absent or invalid. */
+export function parseStatusMetadata (account: Record<string, unknown> | null): RelayAccountStatus | null {
+  if (!account) return null;
+  const metadata = parseMetadata(account.posting_json_metadata);
+  const banksia = metadata['banksia.io'];
+  if (!isPlainObject(banksia) || !isPlainObject(banksia[STATUS_KEY])) return null;
+  const status = banksia[STATUS_KEY] as Record<string, unknown>;
+  if (status.v !== 1 || status.service !== 'banksia-vault-relay') return null;
+  if (String(status.relay_account || '').toLowerCase() !== String(account.name || '').toLowerCase()) return null;
+  return status as unknown as RelayAccountStatus;
+}
+
+/**
+ * Fields that make a status publish worthwhile. Uptime and timestamps are
+ * excluded because they change on every write, but a restart changes
+ * `started_at` and is intentionally included.
+ */
+export function statusFingerprint (status: Partial<RelayAccountStatus> | null): string {
+  if (!status) return '';
+  const capacity = (status.capacity || {}) as Partial<RelayAccountStatus['capacity']>;
+  const relays = Array.isArray(status.relays) ? status.relays : [];
+  return JSON.stringify({
+    relay_account: status.relay_account,
+    portal: status.portal,
+    version: status.version,
+    started_at: status.started_at,
+    tenants: status.tenants,
+    capacity: {
+      max_tenants: capacity.max_tenants,
+      hp: Math.round(numeric(capacity.hp)),
+      max_rc: Math.round(numeric(capacity.max_rc) / 1e9)
+    },
+    relays: relays.map(relay => ({
+      blog: relay?.blog,
+      ok: relay?.ok,
+      certificate: relay?.certificate,
+      period: relay?.period
+    }))
+  });
+}
+
 /**
  * Write the snapshot to `posting_json_metadata["banksia.io"].vault_relay`,
  * preserving every other key. `account_update2` with an empty legacy
  * `json_metadata` stays at posting authority.
  */
-export async function publishStatus ({
+export async function publishStatusIfChanged ({
   hive,
   account,
   wif,
@@ -178,8 +216,12 @@ export async function publishStatus ({
   account: string;
   wif: string;
   status: RelayAccountStatus;
-}): Promise<void> {
+}): Promise<{ published: boolean; reason: string }> {
   const current = await hive.getAccount(account);
+  const existing = parseStatusMetadata(current as Record<string, unknown> | null);
+  if (existing && statusFingerprint(existing) === statusFingerprint(status)) {
+    return { published: false, reason: 'unchanged' };
+  }
   const metadata = parseMetadata(current?.posting_json_metadata);
   const banksia = isPlainObject(metadata['banksia.io']) ? { ...metadata['banksia.io'] } : {};
   banksia[STATUS_KEY] = status;
@@ -190,4 +232,5 @@ export async function publishStatus ({
     posting_json_metadata: JSON.stringify(next),
     extensions: []
   }]], wif);
+  return { published: true, reason: existing ? 'changed' : 'first-publish' };
 }

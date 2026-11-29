@@ -62,11 +62,12 @@ node dist/cli.js doctor   # passes with zero tenants
 node dist/cli.js run
 ```
 
-The relay publishes a status snapshot to its own `posting_json_metadata`
-(`banksia.io.vault_relay`) every six hours: version, uptime, tenant count and a
-capacity estimate derived from the account's current RC. Set
-`"statusPublishMs": 0` to disable it. Readers use the relay account as the
-source of truth instead of polling a URL.
+The relay checks its HP/RC every 15 minutes (`statusCheckMs`) and writes a
+status snapshot to its own `posting_json_metadata`
+(`banksia.io.vault_relay`) only when something meaningful changes: version,
+restart, tenant count, capacity or relay health. Set `"statusCheckMs": 0` to
+disable it. Readers use the relay account as the source of truth instead of
+polling a URL.
 
 Every relay must name its public upload portal. `run` refuses to start without
 `portal` in `relay.config.json`; `doctor` reports it as a failed check.
