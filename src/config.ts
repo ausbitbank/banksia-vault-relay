@@ -15,6 +15,7 @@ export interface HiveNodesConfig {
   timeoutMs: number;
   pollIntervalMs: number;
   confirmations: number;
+  requireIrreversible: boolean;
   historyPages: number;
   historyLimit: number;
   allowInsecureLocalhost: boolean;
@@ -175,8 +176,9 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
     hive: {
       nodes,
       timeoutMs: positiveInt(hiveRaw.timeoutMs, 10_000, 1_000, 120_000),
-      pollIntervalMs: positiveInt(hiveRaw.pollIntervalMs, 30_000, 5_000, 3_600_000),
-      confirmations: positiveInt(hiveRaw.confirmations, 20, 1, 10_000),
+      pollIntervalMs: positiveInt(hiveRaw.pollIntervalMs, 5_000, 1_000, 3_600_000),
+      confirmations: positiveInt(hiveRaw.confirmations, 1, 1, 10_000),
+      requireIrreversible: boolean(hiveRaw.requireIrreversible ?? hiveRaw.require_irreversible, false),
       historyPages: positiveInt(hiveRaw.historyPages, 10, 1, 50),
       historyLimit: positiveInt(hiveRaw.historyLimit, 1_000, 1, 1_000),
       allowInsecureLocalhost,

@@ -143,6 +143,9 @@ describe('config and secrets', () => {
     expect(config.blog).toBe('alice');
     expect(config.hive.nodes).toEqual(['https://api.hive.blog']);
     expect(config.admin.host).toBe('127.0.0.1');
+    expect(config.hive.pollIntervalMs).toBe(5_000);
+    expect(config.hive.confirmations).toBe(1);
+    expect(config.hive.requireIrreversible).toBe(false);
     expect(config.bulletin.v2).toBe(true);
     expect(config.bulletin.shardThreshold).toBe(300);
     expect(normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice-relay', bulletin: { v2: false } }).bulletin.v2).toBe(false);

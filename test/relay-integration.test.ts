@@ -35,6 +35,9 @@ class MockHive {
   broadcasts: Array<{ ops: Array<[string, Record<string, unknown>]>; wif: string }> = [];
   failBroadcastOnce = false;
   failAllBroadcasts = false;
+  headBlock = 100;
+  irreversibleBlock = 100;
+  transactionBlock = 10;
 
   async getAccount (name: string): Promise<Record<string, unknown> | null> {
     return this.accounts.get(name) ?? null;
@@ -62,11 +65,14 @@ class MockHive {
   }
 
   async getDynamicGlobalProperties (): Promise<Record<string, unknown>> {
-    return { head_block_number: 100, last_irreversible_block_num: 100 };
+    return {
+      head_block_number: this.headBlock,
+      last_irreversible_block_num: this.irreversibleBlock
+    };
   }
 
   async getTransaction (): Promise<Record<string, unknown> | null> {
-    return { block_num: 10 };
+    return { block_num: this.transactionBlock };
   }
 
   async getConfig (): Promise<Record<string, unknown>> {
@@ -258,13 +264,37 @@ describe('mocked Hive integration', () => {
   });
 
   it('waits for the configured confirmation depth before granting', async () => {
-    const { relay, db, hive } = await setup();
-    hive.getTransaction = async () => ({ block_num: 99 });
+    const { relay, db, hive, config } = await setup();
+    config.hive.confirmations = 20;
+    hive.transactionBlock = 99;
     const early = await relay.cycle();
     expect(early.payment.inserted).toBe(0);
     expect(db.pendingGrants(BLOG)).toHaveLength(0);
 
-    hive.getTransaction = async () => ({ block_num: 10 });
+    hive.transactionBlock = 10;
+    const confirmed = await relay.cycle();
+    expect(confirmed.payment.inserted).toBe(1);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('grants after one block without waiting for irreversibility by default', async () => {
+    const { relay, db, hive } = await setup();
+    hive.transactionBlock = 99;
+    hive.irreversibleBlock = 90;
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(1);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('can require irreversibility for stricter deployments', async () => {
+    const { relay, db, hive, config } = await setup();
+    config.hive.requireIrreversible = true;
+    hive.transactionBlock = 99;
+    hive.irreversibleBlock = 90;
+    const early = await relay.cycle();
+    expect(early.payment.inserted).toBe(0);
+
+    hive.irreversibleBlock = 100;
     const confirmed = await relay.cycle();
     expect(confirmed.payment.inserted).toBe(1);
     expect(db.statusCounts(BLOG).grantedGrants).toBe(1);

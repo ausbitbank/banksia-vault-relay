@@ -9,8 +9,9 @@
       "https://api.openhive.network"
     ],
     "timeoutMs": 10000,
-    "pollIntervalMs": 30000,
-    "confirmations": 20,
+    "pollIntervalMs": 5000,
+    "confirmations": 1,
+    "requireIrreversible": false,
     "historyPages": 10,
     "historyLimit": 1000,
     "allowInsecureLocalhost": false

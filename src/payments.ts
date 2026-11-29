@@ -200,6 +200,27 @@ export interface HistoryRecord {
   index?: number;
 }
 
+const ZERO_TXID_RE = /^0+$/;
+
+/**
+ * Stable payment identity for a history row.
+ *
+ * `fill_recurrent_transfer` is a virtual operation: Hive reports its trx_id as
+ * all zeros, so using it as a key makes every fill look like the first one and
+ * silently drops later subscribers. Derive a unique id from the block and
+ * operation position instead, and keep the real txid for normal transfers.
+ */
+function historyTxid (record: Record<string, unknown>, fallback = ''): string {
+  const raw = String(record.trx_id || record.trxId || fallback || '');
+  if (raw && !ZERO_TXID_RE.test(raw)) return raw;
+  const block = Number(record.block);
+  const op = Number(record.op_in_trx);
+  if (Number.isInteger(block) && block > 0 && Number.isInteger(op) && op >= 0) {
+    return `virtual:${block}:${op}`;
+  }
+  return '';
+}
+
 export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id?: string } = {}): HistoryRecord | null {
   if (Array.isArray(row) && row.length >= 2 && isPlainObject(row[1]) && Array.isArray(row[1].op)) {
     const record = row[1] as Record<string, unknown>;
@@ -207,7 +228,7 @@ export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id
     return {
       op: [String(op[0] || ''), (op[1] || {}) as Record<string, unknown>],
       timestamp: String(record.timestamp || ''),
-      txid: String(record.trx_id || record.trxId || ''),
+      txid: historyTxid(record),
       index: Number.isInteger(row[0]) ? Number(row[0]) : undefined
     };
   }
@@ -215,14 +236,14 @@ export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id
     return {
       op: [row[0], row[1] as Record<string, unknown>],
       timestamp: String(extra.timestamp || ''),
-      txid: String(extra.trx_id || '')
+      txid: historyTxid({}, extra.trx_id)
     };
   }
   if (isPlainObject(row) && Array.isArray(row.op)) {
     return {
       op: [String(row.op[0] || ''), (row.op[1] || {}) as Record<string, unknown>],
       timestamp: String(row.timestamp || ''),
-      txid: String(row.trx_id || row.trxId || '')
+      txid: historyTxid(row)
     };
   }
   return null;

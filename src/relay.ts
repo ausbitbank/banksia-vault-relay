@@ -337,11 +337,24 @@ export class Relay {
   }
 
   /**
-   * Require the configured confirmation depth and, when the node exposes it,
-   * the irreversible block. Older transactions whose block lookup is no longer
+   * Require the configured confirmation depth and, when opted in, the node's
+   * irreversible block. Older transactions whose block lookup is no longer
    * available are accepted only after a conservative age fallback.
    */
   private async isConfirmed (txid: string, timestamp: string): Promise<boolean> {
+    // Virtual recurring fills have no transaction id, so the block is encoded
+    // in the synthetic id. Check depth directly instead of waiting for the
+    // ten-minute age fallback.
+    const virtual = /^virtual:(\d+):(\d+)$/.exec(txid);
+    if (virtual && this.lastBlock > 0) {
+      const block = Number(virtual[1]);
+      const depth = this.lastBlock - block;
+      if (depth < this.config.hive.confirmations) return false;
+      if (this.config.hive.requireIrreversible &&
+        this.lastIrreversibleBlock > 0 &&
+        block > this.lastIrreversibleBlock) return false;
+      return true;
+    }
     if (this.lastBlock > 0) {
       try {
         const transaction = await this.hive.getTransaction(txid);
@@ -349,7 +362,9 @@ export class Relay {
         if (Number.isFinite(block) && block > 0) {
           const depth = this.lastBlock - block;
           if (depth < this.config.hive.confirmations) return false;
-          if (this.lastIrreversibleBlock > 0 && block > this.lastIrreversibleBlock) return false;
+          if (this.config.hive.requireIrreversible &&
+            this.lastIrreversibleBlock > 0 &&
+            block > this.lastIrreversibleBlock) return false;
           return true;
         }
       } catch {

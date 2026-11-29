@@ -106,8 +106,10 @@ Init options:
   --bundle <path>             creator-exported encrypted relay bundle
   --portal-url <url>          public upload portal (required to run)
   --nodes <url,url>           comma-separated https Hive RPC nodes
-  --poll-ms <number>          polling interval (default 30000)
-  --confirmations <number>    irreversibility confirmations (default 20)
+  --poll-ms <number>          polling interval (default 5000)
+  --confirmations <number>    block depth before granting (default 1)
+  --require-irreversible      also wait for the last irreversible block
+                              (slower; Hive's LIB trails the head by ~20 blocks)
   --admin-port <number>       admin port (default 8787)
   --admin-host <host>         admin bind host (default 127.0.0.1)
   --allow-stale-bundle        keep using a bundle after its period changes
@@ -303,8 +305,9 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
       hive: {
         nodes,
         timeoutMs: 10_000,
-        pollIntervalMs: Number(flag(args, 'poll-ms') || 30_000),
-        confirmations: Number(flag(args, 'confirmations') || 20),
+        pollIntervalMs: Number(flag(args, 'poll-ms') || 5_000),
+        confirmations: Number(flag(args, 'confirmations') || 1),
+        requireIrreversible: boolFlag(args, 'require-irreversible'),
         historyPages: 10,
         historyLimit: 1000,
         allowInsecureLocalhost: false
@@ -403,8 +406,9 @@ async function initCommand (args: ParsedArgs): Promise<number> {
       hive: {
         nodes,
         timeoutMs: 10_000,
-        pollIntervalMs: Number(flag(args, 'poll-ms') || 30_000),
-        confirmations: Number(flag(args, 'confirmations') || 20),
+        pollIntervalMs: Number(flag(args, 'poll-ms') || 5_000),
+        confirmations: Number(flag(args, 'confirmations') || 1),
+        requireIrreversible: boolFlag(args, 'require-irreversible'),
         historyPages: 10,
         historyLimit: 1000,
         allowInsecureLocalhost: false

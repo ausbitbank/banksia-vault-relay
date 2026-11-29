@@ -143,7 +143,7 @@ an immediate operator-triggered pass.
 3. Read the HOM product post; derive recipient, HBD amount and recurrence from
    the chain — never from `blog.vault.price` or a URL.
 4. Poll filtered account history, paginate backwards and wait for the configured
-   confirmation depth / irreversible block.
+   confirmation depth (one block by default; optional irreversible-block gate).
 5. Verify recipient, amount, product, reader key, `sub`, one-time 40-day window,
    recurrence and txid uniqueness.
 6. Persist the grant (`txid` primary key) before any chain write.

@@ -116,9 +116,13 @@ Binds to `127.0.0.1` by default. There are no write endpoints. CORS is absent.
 
 ## Polling and confirmations
 
-`hive.pollIntervalMs` controls the cycle interval (default 30 s).
-`hive.confirmations` (default 20) is the minimum block depth before a payment can
-be granted; the relay also checks the node's last irreversible block. If a node
+`hive.pollIntervalMs` controls the cycle interval (default 5 s).
+`hive.confirmations` (default 1) is the minimum block depth before a payment can
+be granted. By default the relay accepts a payment as soon as it is one block
+deep, so a small membership grant follows the Hive block time rather than the
+~20-block last-irreversible window. Set `hive.requireIrreversible: true` (or
+`--require-irreversible`) to also wait for the node's last irreversible block;
+that is slower by about a minute but rejects every head-block reorg. If a node
 no longer retains an old transaction, the relay accepts a payment only after a
 conservative age fallback of at least 10 minutes (longer for high confirmation
 settings).
