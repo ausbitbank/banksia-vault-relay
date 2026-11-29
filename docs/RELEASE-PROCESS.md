@@ -23,7 +23,9 @@ git push origin v0.2.0
 
 The `release` workflow builds `linux/amd64` + `linux/arm64`, pushes to GHCR,
 signs the digest keylessly with Cosign, attaches an SPDX SBOM attestation and
-publishes build provenance.
+publishes build provenance. Registry verification runs with a two-minute timeout
+so a flaky transparency-log/network call cannot hang the release indefinitely;
+the same commands can always be run manually.
 
 ## Verify
 
