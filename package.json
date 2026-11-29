@@ -1,6 +1,6 @@
 {
   "name": "banksia-vault-relay",
-  "version": "0.1.0",
+  "version": "0.2.0-rc.1",
   "description": "Optional self-hosted Banksia Vault relay: watches verified HBD payments and publishes delegated grant bulletins while the creator is offline.",
   "license": "Unlicense",
   "type": "module",
@@ -26,7 +26,8 @@
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "bench:shards": "npm run build && node scripts/benchmark-shards.mjs"
   },
   "dependencies": {
     "hive-tx": "7.4.1"

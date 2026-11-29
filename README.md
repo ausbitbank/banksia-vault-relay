@@ -16,6 +16,10 @@ Spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
 [`docs/SECURITY.md`](docs/SECURITY.md). Companion main-app changes:
 [`docs/INTEGRATION.md`](docs/INTEGRATION.md).
 
+Before a production/paying deployment: [`docs/OPERATOR-GATES.md`](docs/OPERATOR-GATES.md),
+[`docs/LIVE-SMOKE.md`](docs/LIVE-SMOKE.md), [`docs/AUDIT-PACKET.md`](docs/AUDIT-PACKET.md),
+[`docs/SOAK.md`](docs/SOAK.md) and [`docs/RELEASE-PROCESS.md`](docs/RELEASE-PROCESS.md).
+
 ## Quickstart (under 10 minutes)
 
 Requirements: Node 22.22+ or 24.15+, npm, a dedicated Hive relay account, and a
