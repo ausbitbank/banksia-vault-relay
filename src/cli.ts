@@ -588,6 +588,7 @@ async function runCommand (args: ParsedArgs): Promise<number> {
       portal: suite.portal,
       tenants: relays.length,
       capacity,
+      ok: relays.every(relay => relay.status().ok),
       relays: relays.map(relay => {
         const status = relay.status();
         return {

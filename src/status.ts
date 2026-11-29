@@ -22,6 +22,7 @@ export interface RelayAccountStatus {
   started_at: string;
   updated_at: string;
   uptime_seconds: number;
+  ok: boolean;
   tenants: number;
   capacity: {
     max_tenants: number;
@@ -134,6 +135,7 @@ export function buildStatusPayload ({
   tenants,
   capacity,
   relays,
+  ok = true,
   startedAt,
   now = Date.now()
 }: {
@@ -142,6 +144,7 @@ export function buildStatusPayload ({
   tenants: number;
   capacity: RelayAccountStatus['capacity'];
   relays: RelayAccountStatus['relays'];
+  ok?: boolean;
   startedAt: number;
   now?: number;
 }): RelayAccountStatus {
@@ -154,6 +157,7 @@ export function buildStatusPayload ({
     started_at: new Date(startedAt).toISOString(),
     updated_at: new Date(now).toISOString(),
     uptime_seconds: Math.max(0, Math.floor((now - startedAt) / 1000)),
+    ok: ok === true,
     tenants: Math.max(0, tenants),
     capacity,
     relays
@@ -186,6 +190,7 @@ export function statusFingerprint (status: Partial<RelayAccountStatus> | null): 
     portal: status.portal,
     version: status.version,
     started_at: status.started_at,
+    ok: status.ok === true,
     tenants: status.tenants,
     capacity: {
       max_tenants: capacity.max_tenants,
