@@ -105,6 +105,11 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
     add('relay-rc', true, 'RC check unavailable: ' + safeDetail(error), true);
   }
 
+  add('relay-portal', Boolean(options.config.portal),
+    options.config.portal
+      ? `portal ${options.config.portal}`
+      : 'set "portal" to the public upload URL; run refuses without it');
+
   const relay = options.relay ?? new Relay({
     config: options.config,
     secrets: options.secrets,

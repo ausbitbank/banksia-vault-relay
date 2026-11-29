@@ -201,12 +201,19 @@ describe('config and secrets', () => {
       secretFile: 'data/secrets.env',
       hive: { nodes: ['https://api.hive.blog'] },
       admin: { host: '127.0.0.1', port: 8789, enabled: true },
+      portal: 'https://relay.example.com',
       relays: []
     }, '/srv/relay');
     expect(suite.relays).toEqual([]);
+    expect(suite.portal).toBe('https://relay.example.com');
     expect(suite.admin.port).toBe(8789);
     expect(suite.dataDir).toBe('/srv/relay/data');
     expect(() => normalizeSuiteConfig({ v: 2, relays: null }, '/srv/relay')).toThrow(/relays must be an array/);
+    expect(normalizeSuiteConfig({
+      v: 2,
+      portal: 'http://insecure.example',
+      relays: [{ id: 'alice', blog: 'alice', product: 'alice/membership', relayAccount: 'alice-relay' }]
+    }, '/srv/relay').portal).toBe('');
   });
 
   it('loads per-relay secrets for a multi-relay suite', () => {

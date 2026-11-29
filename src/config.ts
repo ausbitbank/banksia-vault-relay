@@ -35,6 +35,7 @@ export interface RelayConfig {
   bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number; v2: boolean; shardThreshold: number; allowStaleBundle: boolean };
   admin: { host: string; port: number; enabled: boolean };
   dryRun: boolean;
+  portal: string;
 }
 
 export interface RelaySuiteConfig {
@@ -45,6 +46,7 @@ export interface RelaySuiteConfig {
   bulletin: RelayConfig['bulletin'];
   admin: RelayConfig['admin'];
   dryRun: boolean;
+  portal: string;
   relays: RelayConfig[];
 }
 
@@ -84,6 +86,17 @@ function boolean (value: unknown, fallback: boolean): boolean {
 
 function stringValue (value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function validPortal (value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    return url.toString().replace(/\/$/, '');
+  } catch {
+    return '';
+  }
 }
 
 function validNode (value: unknown, allowInsecureLocalhost: boolean): string | null {
@@ -173,7 +186,8 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
       port: positiveInt(adminRaw.port, 8787, 1, 65_535),
       enabled: boolean(adminRaw.enabled, true)
     },
-    dryRun: boolean(raw.dryRun, false)
+    dryRun: boolean(raw.dryRun, false),
+    portal: validPortal(raw.portal)
   };
 }
 
@@ -190,6 +204,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       bulletin: relay.bulletin,
       admin: relay.admin,
       dryRun: relay.dryRun,
+      portal: relay.portal,
       relays: [relay]
     };
   }
@@ -251,6 +266,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       bulletin: defaults.bulletin,
       admin: defaults.admin,
       dryRun: defaults.dryRun,
+      portal: validPortal(raw.portal),
       relays
     };
   }
@@ -263,6 +279,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     bulletin: first.bulletin,
     admin: first.admin,
     dryRun: first.dryRun,
+    portal: validPortal(raw.portal) || first.portal,
     relays
   };
 }

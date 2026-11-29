@@ -88,6 +88,7 @@ Usage:
 
 Bootstrap options (managed hosts: start with no tenants):
   --relay-account <account>   dedicated relay Hive account
+  --portal-url <url>          public upload portal (required to run)
   --nodes <url,url>           comma-separated https Hive RPC nodes
   --admin-port <number>       admin port (default 8787)
   --admin-host <host>         admin bind host (default 127.0.0.1)
@@ -99,6 +100,7 @@ Init options:
   --container <permlink>      hidden grant container (default banksia-vault)
   --relay-account <account>   dedicated relay Hive account
   --bundle <path>             creator-exported encrypted relay bundle
+  --portal-url <url>          public upload portal (required to run)
   --nodes <url,url>           comma-separated https Hive RPC nodes
   --poll-ms <number>          polling interval (default 30000)
   --confirmations <number>    irreversibility confirmations (default 20)
@@ -163,7 +165,8 @@ function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, u
       secretFile: relative(baseDir, relay.secretFile),
       hive: relay.hive,
       bulletin: relay.bulletin
-    }))
+    })),
+    portal: suite.portal
   };
 }
 
@@ -254,6 +257,20 @@ async function addCommand (args: ParsedArgs): Promise<number> {
   }
 }
 
+function requirePortalUrl (value: string): string {
+  const url = String(value || '').trim().replace(/\/$/, '');
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error('A public portal URL is required: pass --portal-url https://relay.example.com.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('The portal URL must use HTTPS.');
+  }
+  return url;
+}
+
 async function bootstrapCommand (args: ParsedArgs): Promise<number> {
   const target = configPath(args);
   // A zero-byte placeholder is what the old runbook created before init.
@@ -264,6 +281,7 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
   try {
     const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
     if (!relayAccount) throw new Error('A relay Hive account is required.');
+    const portalUrl = requirePortalUrl(flag(args, 'portal-url') || String(process.env.PORTAL_URL || ''));
     const postingWif = await askSecret(rl, 'Relay posting WIF', String(process.env.RELAY_POSTING_WIF || ''));
     if (!postingWif) throw new Error('A relay posting WIF is required.');
     const adminToken = String(process.env.RELAY_ADMIN_TOKEN || flag(args, 'admin-token') || token());
@@ -299,6 +317,7 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
         enabled: true
       },
       dryRun: false,
+      portal: portalUrl,
       relays: []
     };
     const config = normalizeSuiteConfig(rawConfig, dirname(target));
@@ -334,6 +353,7 @@ async function initCommand (args: ParsedArgs): Promise<number> {
     const product = flag(args, 'product') || await ask(rl, 'Membership product (author/permlink)');
     const container = flag(args, 'container') || await ask(rl, 'Hidden grant container permlink', 'banksia-vault');
     const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
+    const portalUrl = requirePortalUrl(flag(args, 'portal-url') || String(process.env.PORTAL_URL || ''));
     const bundleSource = resolve(process.cwd(), flag(args, 'bundle') || await ask(rl, 'Encrypted relay bundle path'));
     if (!existsSync(bundleSource)) throw new Error('The relay bundle file does not exist.');
 
@@ -368,6 +388,7 @@ async function initCommand (args: ParsedArgs): Promise<number> {
       product,
       container,
       relayAccount,
+      portal: portalUrl,
       bundleFile: 'data/relay-bundle.json',
       dataDir: 'data',
       secretFile: 'data/secrets.env',
@@ -519,6 +540,9 @@ async function statusCommand (args: ParsedArgs): Promise<number> {
 
 async function runCommand (args: ParsedArgs): Promise<number> {
   const suite = loadSuiteConfigFile(configPath(args));
+  if (!suite.portal) {
+    throw new Error('Set "portal" to your public upload URL in relay.config.json before running (https://...).');
+  }
   if (boolFlag(args, 'dry-run')) {
     for (const config of suite.relays) config.dryRun = true;
   }

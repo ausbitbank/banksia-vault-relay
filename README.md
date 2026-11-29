@@ -31,7 +31,8 @@ cd banksia-vault-relay
 npm ci
 npm run build
 
-# Interactive; pass --blog/--product/--relay-account/--bundle to skip prompts.
+# Interactive; pass --blog/--product/--relay-account/--bundle/--portal-url to
+# skip prompts. The portal URL is required to run.
 node dist/cli.js init
 
 node dist/cli.js doctor
@@ -56,10 +57,13 @@ empty v2 suite and the relay serves `/health` with `relays: []` until a tenant
 arrives:
 
 ```bash
-node dist/cli.js bootstrap --relay-account <relay-account> --admin-host 0.0.0.0 --admin-port 8787
+node dist/cli.js bootstrap --relay-account <relay-account> --portal-url https://relay.example.com --admin-host 0.0.0.0 --admin-port 8787
 node dist/cli.js doctor   # passes with zero tenants
 node dist/cli.js run
 ```
+
+Every relay must name its public upload portal. `run` refuses to start without
+`portal` in `relay.config.json`; `doctor` reports it as a failed check.
 
 `bootstrap` enables `bulletin.allowStaleBundle` by default: a creator-approved
 bundle keeps working across UTC month boundaries and `/health` warns with

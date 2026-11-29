@@ -48,5 +48,6 @@
       "bundleFile": "data/relays/bob/bundle.json",
       "secretFile": "data/secrets/bob.env"
     }
-  ]
+  ],
+  "portal": "https://relay.example.com"
 }
