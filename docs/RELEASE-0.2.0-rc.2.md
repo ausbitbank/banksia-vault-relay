@@ -1,4 +1,4 @@
-# v0.2.0-rc.1 — multi-relay test candidate
+# v0.2.0-rc.2 — multi-relay test candidate
 
 Release candidate for operator-supervised testing. Not audited; not for
 mainstream/paid production use.

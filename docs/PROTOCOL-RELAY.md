@@ -1,6 +1,6 @@
 # Banksia Vault relay extension — `banksia.vault.relay@1`
 
-Status: **v0.2.0-rc.1, optional extension.** The base protocol remains
+Status: **v0.2.0-rc.2, optional extension.** The base protocol remains
 `banksia.vault@1`; a deployment without a relay must behave exactly as before.
 
 The relay is a dedicated Hive account that watches verified HBD payments for one

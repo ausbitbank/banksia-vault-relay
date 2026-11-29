@@ -30,8 +30,11 @@ publishes build provenance.
 ```bash
 IMAGE=ghcr.io/ausbitbank/banksia-vault-relay
 DIGEST=sha256:...
-cosign verify "$IMAGE@$DIGEST"
-cosign verify-attestation --type spdxjson "$IMAGE@$DIGEST"
+ID=https://github.com/ausbitbank/banksia-vault-relay/.github/workflows/release.yml@refs/tags/v0.2.0-rc.2
+cosign verify --certificate-identity "$ID" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE@$DIGEST"
+cosign verify-attestation --type spdxjson --certificate-identity "$ID" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE@$DIGEST"
 docker pull "$IMAGE@$DIGEST"
 docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges "$IMAGE@$DIGEST" --version
