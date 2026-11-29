@@ -60,6 +60,22 @@ per-relay secret files (not the generic environment variables). The suite-level
 
 `/health` returns `ok: true` only when every configured relay is ready.
 
+## Comment cleanup
+
+The relay reuses unchanged v2 shards, but each changed manifest/shard is a new
+comment. After a newer manifest is published it deletes its own superseded
+comments for the current period:
+
+```bash
+node dist/cli.js cleanup
+```
+
+The command has no grace window. Automatic cleanup runs after a publish and on
+an hourly cycle with a 15-minute age grace. It keeps other periods, the current
+manifest/parts/shards, and any comment with replies or votes. The creator's
+dashboard has its own **Delete old bulletin comments** action for
+creator-authored comments; a relay cannot delete those.
+
 ## Docker
 
 ```bash

@@ -124,7 +124,16 @@ chmod 644 relay.config.json
 | `add` | add a blog/relay account to an existing setup, create its secret file and import its bundle |
 | `list` | list configured blog/relay pairs and their bundle/secret files |
 | `status` | print the status JSON from SQLite |
+| `cleanup` | delete superseded relay-authored bulletin/shard/part comments for the current period |
 | `backup` | consistent online SQLite backup (`--to <path>`), mode 0600, never overwrites |
+
+## Comment cleanup
+
+The relay deletes its own superseded same-period bulletin, part and shard
+comments after a newer manifest is published. It keeps other periods, the
+current manifest/parts/shards, and any comment with replies or votes. Automatic
+cleanup runs with a 15-minute grace window; `node dist/cli.js cleanup` performs
+an immediate operator-triggered pass.
 
 ## How it works
 

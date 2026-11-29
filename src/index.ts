@@ -3,6 +3,7 @@ export * from './signing.js';
 export * from './certificate.js';
 export * from './bundle.js';
 export * from './bulletin.js';
+export * from './cleanup.js';
 export * from './payments.js';
 export * from './devices.js';
 export * from './config.js';

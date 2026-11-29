@@ -32,6 +32,7 @@ import {
   type ShardTuple
 } from './bulletin.js';
 import { openRelayBundle, zeroBundlePlaintext, type RelayBundlePlaintext } from './bundle.js';
+import { newestReplyBulletin, planRelayCleanup } from './cleanup.js';
 import { readerDevicesForAccount } from './devices.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
@@ -144,6 +145,7 @@ export class Relay {
   private errors = 0;
   private lastError = '';
   private lastErrorAt = '';
+  private lastCleanupAt = 0;
   private relayRc = { rc: null as number | null, maxRc: null as number | null };
 
   constructor (deps: RelayDependencies) {
@@ -477,6 +479,18 @@ export class Relay {
     try {
       const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
       for (const reply of replies) {
+        // A reused manifest keeps its old permlink while the signed sequence
+        // inside advances, so prefer the metadata sequence over the suffix.
+        let metadata = reply?.json_metadata;
+        if (typeof metadata === 'string') {
+          try { metadata = JSON.parse(metadata) as Record<string, unknown>; } catch { metadata = undefined; }
+        }
+        const bulletin = isPlainObject(metadata) && isPlainObject(metadata.banksia_vault_bulletin)
+          ? metadata.banksia_vault_bulletin
+          : (isPlainObject(metadata) && metadata.v !== undefined ? metadata : null);
+        if (isPlainObject(bulletin) && String(bulletin.period || '') === period && Number.isInteger(Number(bulletin.seq))) {
+          onChain = Math.max(onChain, Number(bulletin.seq));
+        }
         const permlink = String(reply?.permlink || '');
         const match = permlink.match(/^vault-(\d{4}-\d{2})-(\d+)(?:-\d+)?$/);
         if (match && match[1] === period) onChain = Math.max(onChain, Number(match[2]));
@@ -797,6 +811,53 @@ export class Relay {
     }
   }
 
+  /**
+   * Delete relay-authored comments superseded by the latest published manifest.
+   *
+   * A 15-minute grace window keeps the previous manifest/shard available while
+   * readers with a five-minute bulletin cache refresh. Only the current period
+   * is touched; old periods stay for the archive.
+   */
+  async cleanupOldComments (period: string, { minAgeMs = 15 * 60 * 1000 } = {}): Promise<number> {
+    const latest = this.db.latestBulletin(this.config.blog, period);
+    if (!latest || latest.state !== 'published') return 0;
+    let manifest: unknown;
+    try {
+      manifest = JSON.parse(latest.manifest_json);
+    } catch {
+      return 0;
+    }
+    const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
+    const newest = newestReplyBulletin(replies, period);
+    const dbSeq = isPlainObject(manifest) ? Number(manifest.seq) : 0;
+    // If the creator (or another run) has published a newer manifest, delete
+    // the relay's own comments as superseded even if the relay's DB row is the
+    // latest row it knows about.
+    const useNewest = Boolean(newest && newest.seq > dbSeq && newest.permlink);
+    const plan = planRelayCleanup({
+      replies,
+      current: useNewest && newest ? newest.bulletin : manifest,
+      currentPermlink: useNewest && newest ? newest.permlink : bulletinPermlink(period, latest.seq),
+      blog: this.config.blog,
+      period,
+      signer: this.config.relayAccount,
+      minAgeMs,
+      now: this.clock.now()
+    });
+    if (!plan.deletions.length) return 0;
+    const operations = plan.deletions.map(item => ['delete_comment', {
+      author: this.config.relayAccount,
+      permlink: item.permlink
+    }] as [string, Record<string, unknown>]);
+    await this.hive.broadcastOperations(operations, this.secrets.postingWif);
+    this.logger.info('Deleted superseded relay bulletin comments.', {
+      count: operations.length,
+      period,
+      kinds: plan.counts
+    });
+    return operations.length;
+  }
+
   /** Reconcile/publish all outbox rows for one bulletin, idempotently. */
   async publishBulletin (bulletinId: number): Promise<boolean> {
     const row = this.db.getBulletin(bulletinId);
@@ -834,6 +895,14 @@ export class Relay {
         seq: row.seq,
         permlink: bulletinPermlink(row.period, row.seq)
       });
+      try {
+        await this.cleanupOldComments(row.period);
+      } catch (error) {
+        this.recordError(error);
+        this.logger.warn('Relay comment cleanup failed; old comments remain.', {
+          error: (error as Error)?.message || String(error)
+        });
+      }
       return true;
     }
     return false;
@@ -865,6 +934,18 @@ export class Relay {
     }
     const payment = await this.pollPayments();
     const issue = await this.issuePending();
+    const now = this.clock.now();
+    if (now - this.lastCleanupAt >= 60 * 60 * 1000) {
+      this.lastCleanupAt = now;
+      try {
+        await this.cleanupOldComments(currentPeriod(now));
+      } catch (error) {
+        this.recordError(error);
+        this.logger.warn('Relay comment cleanup failed.', {
+          error: (error as Error)?.message || String(error)
+        });
+      }
+    }
     await this.refreshRelayRc();
     return { payment, issue };
   }

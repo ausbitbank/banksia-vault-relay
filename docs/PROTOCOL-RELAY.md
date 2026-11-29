@@ -130,6 +130,21 @@ the period is already `v: 2`, the relay publishes a sharded manifest:
   issuers keeps shard revisions stable.
 - Set `bulletin.v2` to `false` to force the v1 part format for older readers.
 
+### 3.1.1 Reuse and cleanup
+
+The relay remains append-only for its manifests: each issuance advances the
+inner `seq` and normally uses a new permlink. A creator dashboard may reuse a
+creator-authored permlink with a higher inner `seq`; readers MUST rank by the
+inner sequence, not the suffix.
+
+After a newer manifest is published, the relay deletes **its own** superseded
+comments for the current period: older manifests, older parts, and shard
+revisions not listed by the current manifest. It keeps other periods, the
+current manifest/parts/shards, and any comment with replies or votes.
+`node dist/cli.js cleanup` runs this immediately; automatic cleanup runs after a
+publish and hourly with a 15-minute age grace. A relay never deletes comments
+authored by the creator blog.
+
 ### 3.2 Reader devices
 
 Active subscriber accounts are fetched in batches of 100 and their

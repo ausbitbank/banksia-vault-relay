@@ -26,6 +26,7 @@ import { Relay } from './relay.js';
 import { startAdminServer } from './server.js';
 import { publicKeyForWif } from './signing.js';
 import { buildStatusPayload, publishStatusIfChanged, readRelayCapacity } from './status.js';
+import { currentPeriod } from './payments.js';
 import { VERSION } from './server.js';
 import { base64UrlEncode, randomBytes } from './crypto.js';
 
@@ -86,6 +87,7 @@ Usage:
   banksia-vault-relay doctor [--config <path>]
   banksia-vault-relay run [--config <path>] [--dry-run]
   banksia-vault-relay status [--config <path>]
+  banksia-vault-relay cleanup [--config <path>]
   banksia-vault-relay backup [--config <path>] [--to <path>]
 
 Bootstrap options (managed hosts: start with no tenants):
@@ -544,6 +546,34 @@ async function statusCommand (args: ParsedArgs): Promise<number> {
   }
 }
 
+async function cleanupCommand (args: ParsedArgs): Promise<number> {
+  const suite = loadSuiteConfigFile(configPath(args));
+  const secrets = loadSuiteSecrets(suite, { require: true });
+  const db = openDatabase(suite);
+  let total = 0;
+  try {
+    for (const config of suite.relays) {
+      const relaySecrets = secrets.relays.get(config.id)!;
+      const relay = new Relay({
+        config,
+        secrets: relaySecrets,
+        hive: new HiveClient(config.hive),
+        db,
+        logger: loggerFor(relaySecrets, config.dryRun)
+      });
+      await relay.unlockBundle();
+      const period = relay.bundlePeriod || currentPeriod();
+      const count = await relay.cleanupOldComments(period, { minAgeMs: 0 });
+      total += count;
+      process.stdout.write(`${config.id}: deleted ${count} superseded relay comment(s).\n`);
+    }
+    if (!total) process.stdout.write('No superseded relay comments found.\n');
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 async function runCommand (args: ParsedArgs): Promise<number> {
   const suite = loadSuiteConfigFile(configPath(args));
   if (!suite.portal) {
@@ -706,6 +736,7 @@ export async function main (argv = process.argv.slice(2)): Promise<number> {
       case 'doctor': return await doctorCommand(args);
       case 'run': return await runCommand(args);
       case 'status': return await statusCommand(args);
+      case 'cleanup': return await cleanupCommand(args);
       case 'backup': return await backupCommand(args);
       default:
         process.stderr.write(`Unknown command: ${args.command}\n\n${usage()}`);
