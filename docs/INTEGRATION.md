@@ -43,6 +43,11 @@ wrapped entries and shard revisions when issuers switch; the relay falls back to
 a hash of `ringKey` for older bundles. The passphrase is never included and is
 not stored.
 
+The bundle envelope and the sealed keyring may include `comp: "gzip"`. Both the
+website and the relay gzip before AES-GCM, write `comp` only when it is strictly
+smaller, and decompress with the same 1 MiB bound before parsing. `bytes` and
+`hash` in content payloads always describe the uncompressed text.
+
 ## Reader verification
 
 `resolveBulletin` and `verifyBulletin` keep their old strict defaults. The app

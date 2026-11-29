@@ -8,10 +8,14 @@ import {
   encryptContent,
   importP256PrivateJwk,
   openKeyring,
+  openWithPassphrase,
   readerKeyThumbprint,
+  sealKeyring,
+  sealWithPassphrase,
   sha256Base64Url,
   sha256Hex,
   unwrapRingKey,
+  type PassphraseEnvelope,
   type RelayBulletin
 } from '../src/index.js';
 
@@ -96,6 +100,59 @@ describe('v1 keyring seal vector', () => {
       ct: 't2d6XngOCQbYsqW_ZZA6ltWwgUH1d3KtmimsGXGxZ6ZXGYcSGGOMUf6OlZSgWkFcr6Og9s7Ot8SN_lhcrzWAZpRdmJN_s8Y7Ow'
     }, ringKey, { blog: 'alice', period: '2026-11' });
     expect(keyring).toEqual({ '2026-11': 'MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM' });
+  });
+});
+
+describe('compressed payloads and envelopes', () => {
+  const header = { blog: 'alice', permlink: 'members', kid: '2026-11', mode: 'section' };
+  const key = base64UrlEncode(new Uint8Array(32).fill(0x22));
+
+  it('round-trips compressed content with plaintext bytes and hash', async () => {
+    const plaintext = 'members-only text. '.repeat(1000);
+    const payload = await encryptContent(plaintext, key, header, { compress: true });
+    expect(payload.comp).toBe('gzip');
+    expect(payload.cbytes ?? 0).toBeLessThan(payload.bytes);
+    expect(payload.bytes).toBe(new TextEncoder().encode(plaintext).length);
+    await expect(decryptContent(payload, key, header)).resolves.toBe(plaintext);
+  });
+
+  it('fails closed on cbytes, bytes, unknown compression or a decompression limit', async () => {
+    const payload = await encryptContent('members-only text. '.repeat(500), key, header, { compress: true });
+
+    await expect(decryptContent({ ...payload, cbytes: (payload.cbytes ?? 0) + 1 }, key, header))
+      .rejects.toMatchObject({ code: 'VAULT_HASH' });
+    await expect(decryptContent({ ...payload, bytes: payload.bytes + 1 }, key, header))
+      .rejects.toMatchObject({ code: 'VAULT_HASH' });
+    await expect(decryptContent({ ...payload, comp: 'brotli' }, key, header))
+      .rejects.toMatchObject({ code: 'VAULT_BAD_INPUT' });
+    await expect(decryptContent(payload, key, header, { maxBytes: 10 }))
+      .rejects.toMatchObject({ code: 'VAULT_BAD_INPUT' });
+  });
+
+  it('compresses a highly repetitive sealed keyring', async () => {
+    const ringKey = base64UrlEncode(new Uint8Array(32).fill(0x33));
+    const contentKey = base64UrlEncode(new Uint8Array(32).fill(0x44));
+    const keyring: Record<string, string> = {};
+    for (const year of [2026, 2027]) {
+      for (let month = 1; month <= 12; month += 1) {
+        keyring[`${year}-${String(month).padStart(2, '0')}`] = contentKey;
+      }
+    }
+    const sealed = await sealKeyring(keyring, ringKey, { blog: 'alice', period: '2027-12' });
+    expect(sealed.comp).toBe('gzip');
+    await expect(openKeyring(sealed, ringKey, { blog: 'alice', period: '2027-12' })).resolves.toEqual(keyring);
+  });
+
+  it('round-trips a compressed passphrase envelope and rejects unknown compression', async () => {
+    const payload = { note: 'x'.repeat(5000), ringKey: base64UrlEncode(new Uint8Array(32).fill(0x55)) };
+    const sealed = await sealWithPassphrase(payload, 'correct horse battery', 'aad', { iterations: 10000 });
+    expect(sealed.comp).toBe('gzip');
+    await expect(openWithPassphrase(sealed, 'correct horse battery', 'aad')).resolves.toEqual(payload);
+    await expect(openWithPassphrase(
+      { ...sealed, comp: 'brotli' } as unknown as PassphraseEnvelope,
+      'correct horse battery',
+      'aad'
+    )).rejects.toMatchObject({ code: 'VAULT_BAD_INPUT' });
   });
 });
 

@@ -17,6 +17,7 @@ import {
   sha256Hex
 } from './crypto.js';
 import type { GrantHeader, WrappedRingKey } from './crypto.js';
+import { COMPRESSION_GZIP } from './compression.js';
 import { certificateHash, type RelayCertificate } from './certificate.js';
 import { verifyPostingSignature } from './signing.js';
 
@@ -51,7 +52,7 @@ export interface RelayBulletin {
   period: string;
   seq: number;
   issued: string;
-  keyring: { alg?: typeof VAULT_ALG; iv: string; ct: string };
+  keyring: { alg?: typeof VAULT_ALG; comp?: typeof COMPRESSION_GZIP; iv: string; ct: string };
   entries?: BulletinEntry[];
   parts?: Array<{ permlink: string; hash: string; entries?: number }>;
   ringId?: string;
@@ -510,7 +511,7 @@ export async function buildRelayShardedBulletin (options: BuildShardedBulletinOp
     period: options.period,
     seq: options.seq,
     issued: options.issued ?? new Date().toISOString(),
-    keyring: { iv: sealed.iv, ct: sealed.ct },
+    keyring: { ...(sealed.comp ? { comp: sealed.comp } : {}), iv: sealed.iv, ct: sealed.ct },
     shardCount: options.shardCount,
     shards: descriptors,
     signer,

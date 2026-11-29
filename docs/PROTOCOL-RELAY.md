@@ -63,7 +63,7 @@ these relay fields:
   "period": "2026-11",
   "seq": 3,
   "issued": "2026-11-28T12:00:00Z",
-  "keyring": { "alg": "A256GCM", "iv": "...", "ct": "..." },
+  "keyring": { "alg": "A256GCM", "comp": "gzip", "iv": "...", "ct": "..." },
   "entries": [],
   "parts": [],
   "claims": [],
@@ -79,6 +79,10 @@ these relay fields:
 
 Rules:
 
+0. `keyring.comp` is optional and may only be `"gzip"`. When present, the
+   decrypted keyring blob is gzip and is decompressed with a bounded output
+   before JSON parsing. The relay applies the same rule to the relay bundle
+   envelope. Unknown `comp` values fail closed.
 1. The comment author is `delegate_account`; it is parented under the creator's
    `blog.vault.container`.
 2. `signer === delegate_account`.

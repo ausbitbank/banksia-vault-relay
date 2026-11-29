@@ -7,6 +7,13 @@
 // helpers are included because they are the normative v1 vectors and because
 // the integration tests need a reader-side decryptor.
 
+import {
+  COMPRESSION_GZIP,
+  DEFAULT_DECOMPRESSED_LIMIT,
+  gzipIfSmaller,
+  gunzipWithLimit
+} from './compression.js';
+
 export const VAULT_VERSION = 1;
 export const VAULT_ALG = 'A256GCM';
 export const VAULT_WRAP_ALG = 'P256-HKDF-SHA256-A256GCM';
@@ -297,6 +304,14 @@ function normalizeEpk (epk: string): Uint8Array {
   return bytes;
 }
 
+function decompressOrThrow (bytes: Uint8Array, limit: number = DEFAULT_DECOMPRESSED_LIMIT): Uint8Array {
+  try {
+    return gunzipWithLimit(bytes, limit);
+  } catch (error) {
+    throw new VaultCryptoError('VAULT_BAD_INPUT', 'The compressed payload could not be read.', { cause: error });
+  }
+}
+
 export interface GrantHeader {
   blog: string;
   rkt: string;
@@ -378,17 +393,23 @@ export async function sealKeyring (
   keyring: Record<string, string>,
   ringKeyB64: string,
   context: { blog: string; period: string }
-): Promise<{ alg: typeof VAULT_ALG; iv: string; ct: string }> {
+): Promise<{ alg: typeof VAULT_ALG; comp?: typeof COMPRESSION_GZIP; iv: string; ct: string }> {
   if (!isPlainObject(keyring)) throw new VaultCryptoError('VAULT_BAD_INPUT', 'The keyring must be an object.');
   const key = await importAesKey(ringKeyB64, 'ring key');
   const iv = randomBytes(GCM_IV_BYTES);
   const aad = utf8(`${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}`);
-  const ct = await aesGcmEncrypt(key, utf8(canonicalJson(keyring)), iv, aad);
-  return { alg: VAULT_ALG, iv: base64UrlEncode(iv), ct: base64UrlEncode(ct) };
+  const packed = gzipIfSmaller(utf8(canonicalJson(keyring)));
+  const ct = await aesGcmEncrypt(key, packed.bytes, iv, aad);
+  return {
+    alg: VAULT_ALG,
+    ...(packed.comp ? { comp: packed.comp } : {}),
+    iv: base64UrlEncode(iv),
+    ct: base64UrlEncode(ct)
+  };
 }
 
 export async function openKeyring (
-  sealed: { alg?: string; iv: string; ct: string },
+  sealed: { alg?: string; comp?: string; iv: string; ct: string },
   ringKeyB64: string,
   context: { blog: string; period: string }
 ): Promise<Record<string, string>> {
@@ -399,7 +420,13 @@ export async function openKeyring (
   const iv = base64UrlDecode(sealed.iv);
   if (iv.length !== GCM_IV_BYTES) throw new VaultCryptoError('VAULT_BAD_INPUT', 'The keyring IV must be 12 bytes.');
   const aad = utf8(`${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}`);
-  const plain = await aesGcmDecrypt(key, base64UrlDecode(sealed.ct), iv, aad);
+  let plain = await aesGcmDecrypt(key, base64UrlDecode(sealed.ct), iv, aad);
+  if (sealed.comp !== undefined && sealed.comp !== null) {
+    if (sealed.comp !== COMPRESSION_GZIP) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', `Unsupported keyring compression: ${sealed.comp}`);
+    }
+    plain = decompressOrThrow(plain);
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
@@ -415,26 +442,40 @@ export async function encryptContent (
   plaintext: string,
   contentKeyB64: string,
   header: { blog: string; permlink: string; kid: string; mode: string },
-  options: { iv?: Uint8Array } = {}
-): Promise<{ alg: typeof VAULT_ALG; iv: string; ct: string; bytes: number; hash: string }> {
+  options: { iv?: Uint8Array; compress?: boolean } = {}
+): Promise<{
+  alg: typeof VAULT_ALG;
+  comp?: typeof COMPRESSION_GZIP;
+  iv: string;
+  ct: string;
+  bytes: number;
+  cbytes?: number;
+  hash: string;
+}> {
   const key = await importAesKey(contentKeyB64, 'content key');
   const iv = options.iv ?? randomBytes(GCM_IV_BYTES);
-  const bytes = utf8(plaintext);
+  const plaintextBytes = utf8(plaintext);
+  const packed = options.compress === true
+    ? gzipIfSmaller(plaintextBytes)
+    : { bytes: plaintextBytes, comp: null };
   const aad = utf8(`${CONTENT_AAD_PREFIX}|${header.blog}|${header.permlink}|${header.kid}|${header.mode}`);
-  const ct = await aesGcmEncrypt(key, bytes, iv, aad);
+  const ct = await aesGcmEncrypt(key, packed.bytes, iv, aad);
   return {
     alg: VAULT_ALG,
+    ...(packed.comp ? { comp: packed.comp } : {}),
     iv: base64UrlEncode(iv),
     ct: base64UrlEncode(ct),
-    bytes: bytes.length,
+    bytes: plaintextBytes.length,
+    ...(packed.comp ? { cbytes: packed.bytes.length } : {}),
     hash: `sha256:${await sha256Hex(plaintext)}`
   };
 }
 
 export async function decryptContent (
-  payload: { alg?: string; iv: string; ct: string },
+  payload: { alg?: string; comp?: string; cbytes?: number; bytes?: number; iv: string; ct: string },
   contentKeyB64: string,
-  header: { blog: string; permlink: string; kid: string; mode: string }
+  header: { blog: string; permlink: string; kid: string; mode: string },
+  options: { maxBytes?: number } = {}
 ): Promise<string> {
   if (payload.alg !== undefined && payload.alg !== VAULT_ALG) {
     throw new VaultCryptoError('VAULT_BAD_INPUT', `Unsupported payload algorithm: ${payload.alg}`);
@@ -443,7 +484,33 @@ export async function decryptContent (
   const iv = base64UrlDecode(payload.iv);
   if (iv.length !== GCM_IV_BYTES) throw new VaultCryptoError('VAULT_BAD_INPUT', 'The payload IV must be 12 bytes.');
   const aad = utf8(`${CONTENT_AAD_PREFIX}|${header.blog}|${header.permlink}|${header.kid}|${header.mode}`);
-  const plain = await aesGcmDecrypt(key, base64UrlDecode(payload.ct), iv, aad);
+  let plain = await aesGcmDecrypt(key, base64UrlDecode(payload.ct), iv, aad);
+
+  if (payload.cbytes !== undefined) {
+    if (!Number.isInteger(payload.cbytes) || payload.cbytes < 0) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', 'The payload cbytes value must be a non-negative integer.');
+    }
+    if (plain.length !== payload.cbytes) {
+      throw new VaultCryptoError('VAULT_HASH', 'The decrypted payload does not match its compressed length.');
+    }
+  }
+
+  if (payload.comp !== undefined && payload.comp !== null) {
+    if (payload.comp !== COMPRESSION_GZIP) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', `Unsupported payload compression: ${payload.comp}`);
+    }
+    plain = decompressOrThrow(plain, options.maxBytes ?? DEFAULT_DECOMPRESSED_LIMIT);
+  }
+
+  if (payload.bytes !== undefined) {
+    if (!Number.isInteger(payload.bytes) || payload.bytes < 0) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', 'The payload bytes value must be a non-negative integer.');
+    }
+    if (plain.length !== payload.bytes) {
+      throw new VaultCryptoError('VAULT_HASH', 'The decrypted payload does not match its byte length.');
+    }
+  }
+
   return new TextDecoder('utf-8', { fatal: true }).decode(plain);
 }
 
@@ -485,6 +552,7 @@ async function derivePassphraseKey (passphrase: string, salt: Uint8Array, iterat
 
 export interface PassphraseEnvelope {
   alg: 'PBKDF2-SHA256-A256GCM';
+  comp?: typeof COMPRESSION_GZIP;
   kdf: { name: 'PBKDF2'; hash: 'SHA-256'; iterations: number; salt: string };
   iv: string;
   ct: string;
@@ -503,9 +571,11 @@ export async function sealWithPassphrase (
   const salt = options.salt ?? randomBytes(PBKDF2_SALT_BYTES);
   const iv = options.iv ?? randomBytes(GCM_IV_BYTES);
   const key = await derivePassphraseKey(passphrase, salt, iterations);
-  const ct = await aesGcmEncrypt(key, utf8(canonicalJson(payload)), iv, utf8(aadText));
+  const packed = gzipIfSmaller(utf8(canonicalJson(payload)));
+  const ct = await aesGcmEncrypt(key, packed.bytes, iv, utf8(aadText));
   return {
     alg: 'PBKDF2-SHA256-A256GCM',
+    ...(packed.comp ? { comp: packed.comp } : {}),
     kdf: { name: 'PBKDF2', hash: 'SHA-256', iterations, salt: base64UrlEncode(salt) },
     iv: base64UrlEncode(iv),
     ct: base64UrlEncode(ct)
@@ -538,6 +608,14 @@ export async function openWithPassphrase (
   } catch (error) {
     throw new VaultCryptoError('VAULT_BAD_PASSPHRASE', 'The passphrase is incorrect or the bundle is corrupted.', { cause: error });
   }
+
+  if (envelope.comp !== undefined && envelope.comp !== null) {
+    if (envelope.comp !== COMPRESSION_GZIP) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', `Unsupported envelope compression: ${envelope.comp}`);
+    }
+    plain = decompressOrThrow(plain);
+  }
+
   try {
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(plain));
   } catch (error) {
