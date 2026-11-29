@@ -49,11 +49,14 @@ export interface RelaySuiteConfig {
   portal: string;
   /** How often the relay rewrites its public status metadata. 0 disables it. */
   statusPublishMs: number;
+  /** Relay account for an empty managed suite, before the first tenant. */
+  relayAccount: string;
   relays: RelayConfig[];
 }
 
 export interface RelaySuiteSecrets {
   adminToken: string;
+  postingWif: string;
   relays: Map<string, RelaySecrets>;
 }
 
@@ -214,6 +217,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       dryRun: relay.dryRun,
       portal: relay.portal,
       statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+      relayAccount: relay.relayAccount,
       relays: [relay]
     };
   }
@@ -277,6 +281,9 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       dryRun: defaults.dryRun,
       portal: validPortal(raw.portal),
       statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+      relayAccount: HIVE_ACCOUNT_RE.test(String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase())
+        ? String(raw.relayAccount || raw.relay_account).trim().toLowerCase()
+        : '',
       relays
     };
   }
@@ -291,6 +298,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     dryRun: first.dryRun,
     portal: validPortal(raw.portal) || first.portal,
     statusPublishMs: statusPublishInterval(raw.statusPublishMs),
+    relayAccount: first.relayAccount,
     relays
   };
 }
@@ -416,7 +424,7 @@ export function loadSuiteSecrets (suite: RelaySuiteConfig, options: LoadSecretsO
       if (!secrets.bundlePassphrase) throw new Error(`Relay ${id}: RELAY_BUNDLE_PASSPHRASE is missing.`);
     }
   }
-  return { adminToken: suiteSecrets.adminToken, relays };
+  return { adminToken: suiteSecrets.adminToken, postingWif: suiteSecrets.postingWif, relays };
 }
 
 export { MAINNET_CHAIN_ID, WIF_RE, TOKEN_RE };

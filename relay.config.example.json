@@ -3,7 +3,7 @@
   "blog": "alice",
   "product": "alice/membership",
   "container": "banksia-vault",
-  "relayAccount": "alice-relay",
+  "relayAccount": "ausbit-relay",
   "bundleFile": "data/relay-bundle.json",
   "dataDir": "data",
   "secretFile": "data/secrets.env",

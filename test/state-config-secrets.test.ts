@@ -202,10 +202,12 @@ describe('config and secrets', () => {
       hive: { nodes: ['https://api.hive.blog'] },
       admin: { host: '127.0.0.1', port: 8789, enabled: true },
       portal: 'https://relay.example.com',
+      relayAccount: 'ausbit-relay',
       relays: []
     }, '/srv/relay');
     expect(suite.relays).toEqual([]);
     expect(suite.portal).toBe('https://relay.example.com');
+    expect(suite.relayAccount).toBe('ausbit-relay');
     expect(suite.admin.port).toBe(8789);
     expect(suite.dataDir).toBe('/srv/relay/data');
     expect(() => normalizeSuiteConfig({ v: 2, relays: null }, '/srv/relay')).toThrow(/relays must be an array/);

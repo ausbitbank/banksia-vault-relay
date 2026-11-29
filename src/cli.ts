@@ -7,6 +7,7 @@ import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
 import {
   DEFAULT_NODES,
+  MAINNET_CHAIN_ID,
   loadSuiteConfigFile,
   loadSuiteSecrets,
   normalizeConfig,
@@ -168,7 +169,8 @@ function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, u
       bulletin: relay.bulletin
     })),
     portal: suite.portal,
-    statusPublishMs: suite.statusPublishMs
+    statusPublishMs: suite.statusPublishMs,
+    relayAccount: suite.relayAccount
   };
 }
 
@@ -321,6 +323,7 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
       dryRun: false,
       portal: portalUrl,
       statusPublishMs: 6 * 60 * 60 * 1000,
+      relayAccount,
       relays: []
     };
     const config = normalizeSuiteConfig(rawConfig, dirname(target));
@@ -571,13 +574,18 @@ async function runCommand (args: ParsedArgs): Promise<number> {
   const publish = async (): Promise<void> => {
     const config = suite.relays[0];
     const relaySecrets = config ? secrets.relays.get(config.id) : null;
-    if (!config || !relaySecrets || !suite.statusPublishMs) return;
-    const capacity = await readRelayCapacity(new HiveClient(config.hive), config.relayAccount, {
+    const relayAccount = config?.relayAccount || suite.relayAccount;
+    const postingWif = relaySecrets?.postingWif || secrets.postingWif;
+    if (!relayAccount || !postingWif || !suite.statusPublishMs) return;
+    const hive = config
+      ? new HiveClient(config.hive)
+      : new HiveClient({ nodes: DEFAULT_NODES, timeoutMs: 10_000, chainId: MAINNET_CHAIN_ID });
+    const capacity = await readRelayCapacity(hive, relayAccount, {
       statusPublishMs: suite.statusPublishMs,
-      shards: config.bulletin.v2 ? 1 : 0
+      shards: config?.bulletin.v2 ? 1 : 0
     });
     const payload = buildStatusPayload({
-      relayAccount: config.relayAccount,
+      relayAccount,
       portal: suite.portal,
       tenants: relays.length,
       capacity,
@@ -595,13 +603,13 @@ async function runCommand (args: ParsedArgs): Promise<number> {
       startedAt
     });
     await publishStatus({
-      hive: new HiveClient(config.hive),
-      account: config.relayAccount,
-      wif: relaySecrets.postingWif,
+      hive,
+      account: relayAccount,
+      wif: postingWif,
       status: payload
     });
     logger.info('Published relay status metadata.', {
-      account: config.relayAccount,
+      account: relayAccount,
       tenants: payload.tenants,
       capacity: payload.capacity.max_tenants
     });
