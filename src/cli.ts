@@ -175,7 +175,7 @@ function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, u
 }
 
 function relayId (value: string): string {
-  return String(value || '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'relay';
+  return String(value || '').toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[._-]+|[._-]+$/g, '').slice(0, 32) || 'relay';
 }
 
 function writePrivateFile (path: string, content: string): void {

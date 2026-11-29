@@ -218,6 +218,17 @@ describe('config and secrets', () => {
     }, '/srv/relay').portal).toBe('');
   });
 
+  it('accepts dotted account names as relay ids', () => {
+    const suite = normalizeSuiteConfig({
+      v: 2,
+      portal: 'https://relay.example.com',
+      relayAccount: 'ausbit-relay',
+      relays: [{ id: 'ausbit.vsc', blog: 'ausbit.vsc', product: 'ausbit.vsc/membership', relayAccount: 'ausbit-relay' }]
+    }, '/srv/relay');
+    expect(suite.relays[0]!.id).toBe('ausbit.vsc');
+    expect(suite.relays[0]!.bundleFile).toBe('/srv/relay/data/relays/ausbit.vsc/bundle.json');
+  });
+
   it('loads per-relay secrets for a multi-relay suite', () => {
     const dir = tempDir();
     const suiteFile = join(dir, 'relay.config.json');

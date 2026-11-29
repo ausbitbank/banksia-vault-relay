@@ -77,7 +77,7 @@ const WIF_RE = /^5[HJK][1-9A-HJ-NP-Za-km-z]{49}$/;
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,255}$/;
-const RELAY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const RELAY_ID_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const DEFAULT_STATUS_CHECK_MS = 15 * 60 * 1000;
 
 function statusCheckInterval (value: unknown): number {
@@ -132,7 +132,7 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
   if (raw.v !== 1) throw new Error('Unsupported relay config version.');
   const blog = String(raw.blog || '').trim().toLowerCase();
   const id = String(raw.id || blog).trim().toLowerCase();
-  if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, _ or -.');
+  if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, ., _ or -');
   if (!HIVE_ACCOUNT_RE.test(blog)) throw new Error('blog must be a valid Hive account.');
   const relayAccount = String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase();
   if (!HIVE_ACCOUNT_RE.test(relayAccount)) throw new Error('relayAccount must be a valid Hive account.');
@@ -231,7 +231,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
   for (const entry of raw.relays) {
     if (!isPlainObject(entry)) throw new Error('Every relays[] entry must be an object.');
     const id = String(entry.id || entry.blog || '').trim().toLowerCase();
-    if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, _ or -.');
+    if (!RELAY_ID_RE.test(id)) throw new Error('relay id must be 1-32 characters: a-z, 0-9, ., _ or -');
     if (ids.has(id)) throw new Error(`Duplicate relay id: ${id}`);
     const merged = {
       ...raw,
