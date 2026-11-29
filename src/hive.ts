@@ -55,7 +55,7 @@ export class HiveClient {
     return this.nodes.length;
   }
 
-  private async callNode<T> (node: string, method: string, params: unknown[]): Promise<T> {
+  private async callNode<T> (node: string, method: string, params: unknown[] | Record<string, unknown>): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
@@ -87,7 +87,7 @@ export class HiveClient {
   }
 
   /** Try each configured node once, starting at the last known good node. */
-  async rpc<T> (method: string, params: unknown[] = []): Promise<T> {
+  async rpc<T> (method: string, params: unknown[] | Record<string, unknown> = []): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; attempt < this.nodes.length; attempt++) {
       const position = (this.index + attempt) % this.nodes.length;

@@ -113,7 +113,7 @@ export async function readRelayCapacity (
   const [rows, globals, stats] = await Promise.all([
     hive.getAccounts([account]),
     hive.getDynamicGlobalProperties(),
-    hive.rpc<{ rc_stats?: { comment?: number } }>('rc_api.get_rc_stats', [{}])
+    hive.rpc<{ rc_stats?: { comment?: number } }>('rc_api.get_rc_stats', {})
   ]);
   const row = rows[0] || {};
   const rc = await hive.findRcAccounts([account]);
