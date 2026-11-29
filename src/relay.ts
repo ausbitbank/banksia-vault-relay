@@ -340,6 +340,19 @@ export class Relay {
    * available are accepted only after a conservative age fallback.
    */
   private async isConfirmed (txid: string, timestamp: string): Promise<boolean> {
+    // Virtual recurring fills have no transaction id, so the block is encoded
+    // in the synthetic id. Check depth directly instead of waiting for the
+    // ten-minute age fallback.
+    const virtual = /^virtual:(\d+):(\d+)$/.exec(txid);
+    if (virtual) {
+      const block = Number(virtual[1]);
+      if (this.lastBlock > 0) {
+        const depth = this.lastBlock - block;
+        if (depth < this.config.hive.confirmations) return false;
+        if (this.lastIrreversibleBlock > 0 && block > this.lastIrreversibleBlock) return false;
+        return true;
+      }
+    }
     if (this.lastBlock > 0) {
       try {
         const transaction = await this.hive.getTransaction(txid);

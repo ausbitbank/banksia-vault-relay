@@ -60,6 +60,27 @@ describe('payment verification', () => {
     expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + (730 + 24) * 3_600_000).toISOString());
   });
 
+  it('gives virtual recurring fills a unique id from block and op position', async () => {
+    const firstRow = paymentRow({ readerKey, type: 'fill_recurrent_transfer', remaining: 11, txid: '0'.repeat(40) });
+    const firstRecord = firstRow[1] as Record<string, unknown>;
+    firstRecord.block = 112084353;
+    firstRecord.op_in_trx = 2;
+    const first = await verifyPayment(firstRow, plan);
+    expect(first.ok).toBe(true);
+    expect(first.txid).toBe('virtual:112084353:2');
+
+    const secondRow = paymentRow({ readerKey, type: 'fill_recurrent_transfer', remaining: 50, txid: '0'.repeat(40) });
+    const secondRecord = secondRow[1] as Record<string, unknown>;
+    secondRecord.block = 112084400;
+    secondRecord.op_in_trx = 1;
+    const second = await verifyPayment(secondRow, plan, { seenTxids: new Set([first.txid]) });
+    expect(second.ok).toBe(true);
+    expect(second.txid).toBe('virtual:112084400:1');
+
+    await expect(verifyPayment(firstRow, plan, { seenTxids: new Set([first.txid]) }))
+      .resolves.toMatchObject({ code: 'duplicate' });
+  });
+
   it('rejects wrong recipient, amount, product, memo and duplicate txid', async () => {
     await expect(verifyPayment(paymentRow({ readerKey, to: 'mallory' }), plan)).resolves.toMatchObject({ code: 'recipient' });
     await expect(verifyPayment(paymentRow({ readerKey, amount: '4.000 HBD' }), plan)).resolves.toMatchObject({ code: 'amount' });
