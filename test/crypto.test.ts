@@ -123,6 +123,8 @@ describe('compressed payloads and envelopes', () => {
       .rejects.toMatchObject({ code: 'VAULT_HASH' });
     await expect(decryptContent({ ...payload, bytes: payload.bytes + 1 }, key, header))
       .rejects.toMatchObject({ code: 'VAULT_HASH' });
+    await expect(decryptContent({ ...payload, comp: undefined }, key, header))
+      .rejects.toMatchObject({ code: 'VAULT_BAD_INPUT' });
     await expect(decryptContent({ ...payload, comp: 'brotli' }, key, header))
       .rejects.toMatchObject({ code: 'VAULT_BAD_INPUT' });
     await expect(decryptContent(payload, key, header, { maxBytes: 10 }))

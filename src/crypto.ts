@@ -487,6 +487,9 @@ export async function decryptContent (
   let plain = await aesGcmDecrypt(key, base64UrlDecode(payload.ct), iv, aad);
 
   if (payload.cbytes !== undefined) {
+    if (payload.comp === undefined || payload.comp === null) {
+      throw new VaultCryptoError('VAULT_BAD_INPUT', 'The payload cbytes value requires comp.');
+    }
     if (!Number.isInteger(payload.cbytes) || payload.cbytes < 0) {
       throw new VaultCryptoError('VAULT_BAD_INPUT', 'The payload cbytes value must be a non-negative integer.');
     }
