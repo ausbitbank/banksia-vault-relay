@@ -8,7 +8,7 @@ import type { RelayConfig } from './config.js';
 import type { Logger } from './logger.js';
 import type { Relay, RelayStatus } from './relay.js';
 
-const VERSION = '0.2.0-rc.2';
+const VERSION = '0.2.0-rc.3';
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 
 export interface AdminServerOptions {
