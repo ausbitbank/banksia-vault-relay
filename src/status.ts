@@ -62,7 +62,10 @@ function parseMetadata (value: unknown): Record<string, unknown> {
 
 /** HP from a vesting-shares string and the chain's vesting fund ratio. */
 export function hpFromAccount (account: Record<string, unknown>, globals: Record<string, unknown>): number {
-  const vests = numeric(String(account.vesting_shares || '').split(' ')[0]);
+  const owned = numeric(String(account.vesting_shares || '').split(' ')[0]);
+  const received = numeric(String(account.received_vesting_shares || '').split(' ')[0]);
+  const delegated = numeric(String(account.delegated_vesting_shares || '').split(' ')[0]);
+  const vests = Math.max(0, owned + received - delegated);
   const fund = numeric(String(globals.total_vesting_fund_hive || '').split(' ')[0]);
   const shares = numeric(String(globals.total_vesting_shares || '').split(' ')[0]);
   if (!vests || !fund || !shares) return 0;

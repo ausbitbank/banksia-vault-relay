@@ -140,8 +140,13 @@ export class HiveClient {
   }
 
   findRcAccounts (accounts: string[]): Promise<Record<string, unknown>[]> {
-    return this.rpc<Record<string, unknown>[]>('rc_api.find_rc_accounts', { accounts })
-      .then(result => Array.isArray(result) ? result : []);
+    return this.rpc<Record<string, unknown>[] | { rc_accounts?: Record<string, unknown>[] }>(
+      'rc_api.find_rc_accounts',
+      { accounts }
+    ).then(result => {
+      if (Array.isArray(result)) return result;
+      return Array.isArray(result?.rc_accounts) ? result.rc_accounts : [];
+    });
   }
 
   /**

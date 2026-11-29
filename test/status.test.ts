@@ -9,7 +9,7 @@ import {
 describe('relay account status metadata', () => {
   it('derives HP from vesting shares and the chain ratio', () => {
     const hp = hpFromAccount(
-      { vesting_shares: '80051.000000 VESTS' },
+      { vesting_shares: '1.000000 VESTS', received_vesting_shares: '80050.000000 VESTS' },
       { total_vesting_fund_hive: '219909479.496 HIVE', total_vesting_shares: '352077631422.833900 VESTS' }
     );
     expect(hp).toBeGreaterThan(49);
