@@ -3,7 +3,8 @@ import {
   buildStatusPayload,
   estimateCapacity,
   hpFromAccount,
-  publishStatusIfChanged
+  publishStatusIfChanged,
+  readRelayCapacity
 } from '../src/status.js';
 
 describe('relay account status metadata', () => {
@@ -22,6 +23,27 @@ describe('relay account status metadata', () => {
     expect(large.max_tenants).toBeGreaterThan(small.max_tenants);
     expect(small.max_tenants).toBeGreaterThan(0);
     expect(small.rc_per_day).toBe(Math.round(85_000_000_000 / 5));
+  });
+
+  it('keeps a status snapshot possible when the node has no rc_api', async () => {
+    const hive = {
+      getAccounts: async () => [{
+        name: 'ausbit-relay',
+        vesting_shares: '1.000000 VESTS',
+        received_vesting_shares: '0.000000 VESTS',
+        delegated_vesting_shares: '0.000000 VESTS'
+      }],
+      getDynamicGlobalProperties: async () => ({
+        total_vesting_fund_hive: '1.000 HIVE',
+        total_vesting_shares: '1.000000 VESTS'
+      }),
+      rpc: async () => { throw new Error('rc_api unavailable'); },
+      findRcAccounts: async () => { throw new Error('rc_api unavailable'); }
+    };
+    const capacity = await readRelayCapacity(hive as never, 'ausbit-relay');
+    expect(capacity.hp).toBe(1);
+    expect(capacity.max_rc).toBe(0);
+    expect(capacity.max_tenants).toBe(0);
   });
 
   it('writes the snapshot under banksia.io.vault_relay and keeps other keys', async () => {

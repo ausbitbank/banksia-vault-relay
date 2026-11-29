@@ -1,7 +1,13 @@
 // `relay doctor`: fail-fast operational checks before a live run.
 
 import { readFileSync } from 'node:fs';
-import type { RelayConfig, RelaySecrets } from './config.js';
+import {
+  validateAdminToken,
+  type RelayConfig,
+  type RelaySecrets,
+  type RelaySuiteConfig,
+  type RelaySuiteSecrets
+} from './config.js';
 import { openRelayBundle } from './bundle.js';
 import type { RelayDatabase } from './db.js';
 import type { HiveClient } from './hive.js';
@@ -97,7 +103,7 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
     } else {
       const mana = row.rc_manabar as { current_mana?: unknown; max_mana?: unknown } | undefined;
       const current = Number(mana?.current_mana ?? row.rc_current_mana ?? 0);
-      const max = Number(mana?.max_mana ?? row.rc_max_mana ?? 0);
+      const max = Number(mana?.max_mana ?? row.max_rc ?? row.rc_max_mana ?? 0);
       const ok = !max || current > max * 0.02;
       add('relay-rc', ok, ok ? 'relay account has RC headroom' : 'relay account RC is below 2%');
     }
@@ -188,4 +194,84 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
 
   const ok = checks.every(check => check.ok || check.warning);
   return { ok, checks };
+}
+
+export interface SuiteDoctorOptions {
+  suite: Pick<RelaySuiteConfig, 'relayAccount' | 'portal' | 'admin'>;
+  secrets: Pick<RelaySuiteSecrets, 'postingWif' | 'adminToken'>;
+  hive: HiveClient;
+}
+
+/**
+ * Checks for a managed suite that has no tenants yet. Without this, `doctor`
+ * would pass vacuously until the first creator arrives.
+ */
+export async function runSuiteDoctor (options: SuiteDoctorOptions): Promise<DoctorResult> {
+  const checks: DoctorCheck[] = [];
+  const add = (name: string, ok: boolean, detail: string, warning = false): void => {
+    checks.push({ name, ok, detail, warning });
+  };
+  const account = String(options.suite.relayAccount || '').trim().toLowerCase();
+
+  try {
+    const props = await options.hive.getDynamicGlobalProperties();
+    const head = Number(props.head_block_number ?? props.last_irreversible_block_num ?? 0);
+    add('hive-connectivity', head > 0, head > 0 ? `head block ${head}` : 'no head block returned');
+  } catch (error) {
+    add('hive-connectivity', false, safeDetail(error));
+  }
+
+  add('relay-account-name', Boolean(account),
+    account ? `@${account}` : 'set "relayAccount" in relay.config.json');
+
+  let relayAccount: Awaited<ReturnType<HiveClient['getAccount']>> = null;
+  if (account) {
+    try {
+      relayAccount = await options.hive.getAccount(account);
+      add('relay-account', Boolean(relayAccount), relayAccount ? `@${account} exists` : 'relay account not found');
+    } catch (error) {
+      add('relay-account', false, safeDetail(error));
+    }
+  }
+
+  try {
+    const derived = publicKeyForWif(options.secrets.postingWif);
+    const keys = postingKeysFromAccount(relayAccount);
+    const ok = keys.includes(derived);
+    add('relay-posting-key', ok, ok ? 'posting WIF matches relay authority' : 'posting WIF is not in the relay posting authority');
+  } catch (error) {
+    add('relay-posting-key', false, safeDetail(error));
+  }
+
+  if (account) {
+    try {
+      const rows = await options.hive.findRcAccounts([account]);
+      const row = rows[0];
+      if (!row) {
+        add('relay-rc', true, 'RC endpoint returned no row; RC is advisory', true);
+      } else {
+        const mana = row.rc_manabar as { current_mana?: unknown; max_mana?: unknown } | undefined;
+        const current = Number(mana?.current_mana ?? row.rc_current_mana ?? 0);
+        const max = Number(mana?.max_mana ?? row.max_rc ?? row.rc_max_mana ?? 0);
+        const ok = !max || current > max * 0.02;
+        add('relay-rc', ok, ok ? 'relay account has RC headroom' : 'relay account RC is below 2%');
+      }
+    } catch (error) {
+      add('relay-rc', true, 'RC check unavailable: ' + safeDetail(error), true);
+    }
+  }
+
+  add('relay-portal', Boolean(options.suite.portal),
+    options.suite.portal
+      ? `portal ${options.suite.portal}`
+      : 'set "portal" to the public upload URL; run refuses without it');
+
+  const adminEnabled = options.suite.admin.enabled !== false;
+  const adminTokenOk = !adminEnabled || validateAdminToken(options.secrets.adminToken);
+  add('admin-token', adminTokenOk,
+    !adminEnabled
+      ? 'admin surface is disabled'
+      : (adminTokenOk ? 'admin token is present' : 'RELAY_ADMIN_TOKEN is missing or too short'));
+
+  return { ok: checks.every(check => check.ok || check.warning), checks };
 }

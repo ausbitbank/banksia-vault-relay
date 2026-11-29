@@ -28,6 +28,7 @@ const status: RelayStatus = {
   pendingGrants: 2,
   queuedGrants: 0,
   grantedGrants: 5,
+  failedGrants: 1,
   pendingOutbox: 0,
   errors: 1,
   warnings: [],
@@ -94,6 +95,7 @@ describe('admin HTTP surface', () => {
     expect(metrics.status).toBe(200);
     const text = await metrics.text();
     expect(text).toContain('banksia_relay_pending_grants 2');
+    expect(text).toContain('banksia_relay_failed_grants 1');
     expect(text).toContain('banksia_relay_certificate_valid 1');
     expect(text).toContain('banksia_relay_warnings 0');
   });

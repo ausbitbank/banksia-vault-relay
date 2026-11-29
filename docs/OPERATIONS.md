@@ -50,7 +50,8 @@ The v2 shape is documented in `relay.config.multi.example.json`. Each relay can
 override `hive` or `bulletin`; otherwise it inherits the suite settings. In a
 multi-relay suite, posting WIFs and bundle passphrases are read from the
 per-relay secret files (not the generic environment variables). The suite-level
-`secretFile` supplies `RELAY_ADMIN_TOKEN`.
+`secretFile` supplies `RELAY_ADMIN_TOKEN` and, when a provider `relayAccount` is
+configured, its `RELAY_POSTING_WIF` for the public status snapshot.
 
 `/status` returns a combined object for multiple relays:
 
@@ -72,8 +73,9 @@ node dist/cli.js cleanup
 
 The command has no grace window. Automatic cleanup runs after a publish and on
 an hourly cycle with a 15-minute age grace. It keeps other periods, the current
-manifest/parts/shards, and any comment with replies or votes. The creator's
-dashboard has its own **Delete old bulletin comments** action for
+manifest/parts/shards, any comment with replies or votes, and comments older
+than Hive's seven-day deletable window (the chain rejects those deletes). The
+creator's dashboard has its own **Delete old bulletin comments** action for
 creator-authored comments; a relay cannot delete those.
 
 ## Docker
@@ -116,21 +118,50 @@ Binds to `127.0.0.1` by default. There are no write endpoints. CORS is absent.
 
 ## Polling and confirmations
 
-`hive.pollIntervalMs` controls the cycle interval (default 5 s).
+`hive.pollIntervalMs` controls the idle delay between cycles (default 5 s). The
+delay is jittered slightly so multiple tenants do not poll in lockstep. A failed
+cycle uses capped exponential backoff (up to 60 s) with jitter and resets on the
+next success.
+
+Each cycle first asks for the **newest matching history row only** (limit 1). If
+that row's index is at or below the stored cursor, nothing can have arrived and
+the relay stops there — an idle tenant downloads one row instead of a full page.
+When activity is detected, a capped 100-row active page is fetched; deeper
+catch-up pages use `hive.historyLimit`. The product post is only read when a row
+actually carries a Vault payment memo for the blog. In a multi-tenant suite that
+shares Hive nodes, one client is shared per node set and the head-block read is
+coalesced for 1 s.
+
+History is filtered to `transfer`, `recurrent_transfer`,
+`fill_recurrent_transfer` and `failed_recurrent_transfer`, paginated backwards,
+and capped by `hive.historyPages` × `hive.historyLimit` per cycle. An account
+whose 40-day transfer history exceeds that bound needs higher settings (or a
+HAF/indexer); this is the pagination limit noted in `docs/SECURITY.md`.
+
 `hive.confirmations` (default 1) is the minimum block depth before a payment can
-be granted. By default the relay accepts a payment as soon as it is one block
-deep, so a small membership grant follows the Hive block time rather than the
-~20-block last-irreversible window. Set `hive.requireIrreversible: true` (or
+be granted. Account-history rows include their block, so depth is checked
+directly; `get_transaction` is only a fallback for a row that omits it. By
+default the relay accepts a payment as soon as it is one block deep, so a small
+membership grant follows the Hive block time rather than the ~20-block
+last-irreversible window. Set `hive.requireIrreversible: true` (or
 `--require-irreversible`) to also wait for the node's last irreversible block;
 that is slower by about a minute but rejects every head-block reorg. If a node
 no longer retains an old transaction, the relay accepts a payment only after a
 conservative age fallback of at least 10 minutes (longer for high confirmation
 settings).
 
-History is filtered to `transfer`, `recurrent_transfer`,
-`fill_recurrent_transfer` and `failed_recurrent_transfer`, paginated backwards,
-and capped by `hive.historyPages` × `hive.historyLimit`. A page-cap stop keeps
-the cursor just above the oldest fetched row so the next cycle continues.
+The cycle's RC snapshot is refreshed at most once every five minutes; the
+status publisher reads capacity on its own `statusCheckMs` timer. RC is
+advisory and does not gate issuance. Forced certificate checks (before signing
+and broadcasting) are coalesced to at most one account read every five seconds,
+so a large multi-part bulletin does not turn into one account lookup per
+signature. Both Hive accounts needed by a certificate check are fetched in one
+request.
+
+Polling cost is roughly one tiny history probe per tenant per cycle plus the
+shared head read. For a large suite, raise `hive.pollIntervalMs` (for example
+10–15 s) and/or point the suite at a Hive node you operate; Hive does not offer
+a multi-account history subscription that would replace the per-tenant probe.
 
 ## v2 shards and reader devices
 
@@ -156,6 +187,9 @@ always included even when no registry entry exists.
    broadcast is retried with the same permlink. Grants become `granted` only
    after every outbox row is done.
 4. On startup the relay reconciles the unfinished bulletin before polling again.
+   If that bulletin was signed for an earlier bundle period or ring (for example
+   a rotation between the DB commit and broadcast), it is marked failed and its
+   grants return to `pending` so they are reissued with the current bundle.
 
 ## Stale bundle period
 
@@ -174,23 +208,28 @@ grants immediately. Existing bulletins remain on chain but readers hide them.
 
 ## Status JSON
 
-`relay status` prints the same object as `GET /status`. Useful fields:
+With several relay accounts, each account's `posting_json_metadata` receives a
+snapshot for the tenants it serves. `relay status` prints the same object as
+`GET /status`. Useful fields:
 
 - `certificate.valid`, `certificate.reason`, `certificate.notAfter`
 - `period`, `bundleCurrent`, `lastBlock`, `lastPaymentAt`, `lastBulletin`
 - `lastBulletin.version`, `.parts`, `.shards`
-- `pendingGrants`, `queuedGrants`, `grantedGrants`, `pendingOutbox`
+- `pendingGrants`, `queuedGrants`, `grantedGrants`, `failedGrants`,
+  `pendingOutbox`
 - `errors`, `warnings`, `lastError`, `relayRc`
 - warnings include `bundle-period-stale`, `certificate-invalid:*`,
-  `certificate-expires-soon` (under 14 days), `relay-rc-low` (under 5%) and
-  `outbox-pending`
+  `certificate-expires-soon` (under 14 days), `relay-rc-low` (under 5%),
+  `outbox-pending` and `poll-stalled` (no successful poll for six intervals)
 - `dryRun`, `startedAt`, `lastPollAt`
 
 ## Graceful shutdown
 
-`SIGINT`/`SIGTERM` stop the loop, close the admin server and SQLite, and clear the
-in-memory bundle reference. A broadcast already in flight is reconciled on the
-next start.
+`SIGINT`/`SIGTERM` stop the loop and allow an in-flight cycle to finish (up to
+25 s), then flush the throttled head/poll timestamps, close the admin server and
+SQLite, and clear the in-memory bundle reference. The compose file sets
+`stop_grace_period: 40s` so Docker does not send `SIGKILL` first. A broadcast
+that is still uncertain is reconciled on the next start.
 
 ## Backup and restore
 

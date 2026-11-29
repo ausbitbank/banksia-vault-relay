@@ -24,26 +24,41 @@ export interface HiveContent {
 }
 
 export class HiveRpcError extends Error {
-  constructor (message: string, readonly node?: string) {
+  constructor (
+    message: string,
+    readonly node?: string,
+    /** True when the node answered with a JSON-RPC application error. */
+    readonly application = false
+  ) {
     super(message);
     this.name = 'HiveRpcError';
   }
 }
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+/** Relay cycles in one suite start together; share one head read for this long. */
+const HEAD_CACHE_MS = 1_000;
 
 export class HiveClient {
   private nodes: string[];
   private timeoutMs: number;
+  private chainId: string;
   private index = 0;
   private lastNode = '';
+  private headCache: { value: Record<string, unknown>; at: number } | null = null;
 
   constructor (config: Pick<HiveNodesConfig, 'nodes' | 'timeoutMs' | 'chainId'>) {
     this.nodes = config.nodes.slice();
     this.timeoutMs = config.timeoutMs;
+    this.chainId = config.chainId;
     if (!this.nodes.length) throw new Error('No Hive RPC nodes configured.');
+    this.applyHiveTxConfig();
+  }
+
+  /** hive-tx keeps process-global settings; re-assert ours before signing. */
+  private applyHiveTxConfig (): void {
     hiveTxConfig.nodes = this.nodes;
-    hiveTxConfig.chain_id = config.chainId;
+    hiveTxConfig.chain_id = this.chainId;
     hiveTxConfig.timeout = this.timeoutMs;
   }
 
@@ -73,7 +88,7 @@ export class HiveClient {
         result?: T; error?: { message?: string; code?: number; data?: unknown };
       };
       if (payload.error) {
-        throw new HiveRpcError(payload.error.message || 'Hive RPC error', node);
+        throw new HiveRpcError(payload.error.message || 'Hive RPC error', node, true);
       }
       if (!('result' in payload)) throw new HiveRpcError('Hive RPC response has no result', node);
       return payload.result as T;
@@ -86,8 +101,16 @@ export class HiveClient {
     }
   }
 
-  /** Try each configured node once, starting at the last known good node. */
-  async rpc<T> (method: string, params: unknown[] | Record<string, unknown> = []): Promise<T> {
+  /**
+   * Try each configured node once, starting at the last known good node.
+   * Broadcasts opt out of application-error failover: a rejected transaction
+   * is deterministic, and replaying it against every node only adds delay.
+   */
+  async rpc<T> (
+    method: string,
+    params: unknown[] | Record<string, unknown> = [],
+    options: { retryApplicationErrors?: boolean } = {}
+  ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 0; attempt < this.nodes.length; attempt++) {
       const position = (this.index + attempt) % this.nodes.length;
@@ -99,6 +122,10 @@ export class HiveClient {
         return result;
       } catch (error) {
         lastError = error;
+        if (options.retryApplicationErrors === false &&
+          error instanceof HiveRpcError && error.application) {
+          throw error;
+        }
       }
     }
     const message = lastError instanceof Error ? lastError.message : 'all Hive nodes failed';
@@ -127,8 +154,14 @@ export class HiveClient {
       .then(rows => Array.isArray(rows) ? rows : []);
   }
 
-  getDynamicGlobalProperties (): Promise<Record<string, unknown>> {
-    return this.rpc<Record<string, unknown>>('condenser_api.get_dynamic_global_properties', []);
+  async getDynamicGlobalProperties (): Promise<Record<string, unknown>> {
+    const now = Date.now();
+    if (this.headCache && now - this.headCache.at < HEAD_CACHE_MS) {
+      return this.headCache.value;
+    }
+    const value = await this.rpc<Record<string, unknown>>('condenser_api.get_dynamic_global_properties', []);
+    this.headCache = { value, at: Date.now() };
+    return value;
   }
 
   getTransaction (txid: string): Promise<Record<string, unknown> | null> {
@@ -154,6 +187,7 @@ export class HiveClient {
    * hive-tx uses the same controlled node list for its dynamic-properties read.
    */
   async broadcastOperations (operations: Array<[string, Record<string, unknown>]>, wif: string): Promise<Record<string, unknown>> {
+    this.applyHiveTxConfig();
     const tx = new Transaction();
     for (const [name, body] of operations) {
       await tx.addOperation(name as never, body as never);
@@ -161,6 +195,10 @@ export class HiveClient {
     const { PrivateKey } = await import('hive-tx');
     tx.sign(PrivateKey.from(wif));
     if (!tx.transaction) throw new HiveRpcError('The transaction was not built.');
-    return this.rpc<Record<string, unknown>>('condenser_api.broadcast_transaction_synchronous', [tx.transaction]);
+    return this.rpc<Record<string, unknown>>(
+      'condenser_api.broadcast_transaction_synchronous',
+      [tx.transaction],
+      { retryApplicationErrors: false }
+    );
   }
 }

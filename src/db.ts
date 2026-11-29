@@ -138,6 +138,8 @@ export class RelayDatabase {
       CREATE INDEX IF NOT EXISTS idx_grants_blog_reader ON grants(blog, reader_key);
       CREATE INDEX IF NOT EXISTS idx_grants_period_seq ON grants(period, seq);
       CREATE INDEX IF NOT EXISTS idx_grants_state_created ON grants(state, created_at);
+      CREATE INDEX IF NOT EXISTS idx_grants_blog_state_created ON grants(blog, state, created_at);
+      CREATE INDEX IF NOT EXISTS idx_grants_blog_state_expires ON grants(blog, state, expires);
       CREATE TABLE IF NOT EXISTS bulletins (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         blog TEXT NOT NULL,
@@ -154,6 +156,7 @@ export class RelayDatabase {
         UNIQUE (blog, period, seq)
       );
       CREATE INDEX IF NOT EXISTS idx_bulletins_state ON bulletins(state, id);
+      CREATE INDEX IF NOT EXISTS idx_bulletins_blog_state ON bulletins(blog, state, id);
       CREATE TABLE IF NOT EXISTS outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         bulletin_id INTEGER NOT NULL REFERENCES bulletins(id),
@@ -263,9 +266,23 @@ export class RelayDatabase {
     return new Set(rows.map(row => row.txid));
   }
 
+  /** Point lookup for a payment that is already granted (no bulk history load). */
+  hasTxid (txid: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 AS found FROM grants WHERE txid = ?').get(txid));
+  }
+
   pendingGrants (blog: string): GrantRow[] {
     return this.db.prepare("SELECT * FROM grants WHERE blog = ? AND state = 'pending' ORDER BY created_at, txid")
       .all(blog) as unknown as GrantRow[];
+  }
+
+  /** Retire pending grants whose access window already elapsed. */
+  expirePendingGrants (blog: string, nowIso: string): number {
+    const result = this.db.prepare(`
+      UPDATE grants SET state = 'failed', updated_at = ?
+      WHERE blog = ? AND state = 'pending' AND expires <= ?
+    `).run(nowIso, blog, nowIso) as { changes: number };
+    return Number(result.changes) || 0;
   }
 
   /** One row per reader key, newest (latest expiry) wins. */
@@ -373,10 +390,14 @@ export class RelayDatabase {
           stamp
         );
       }
+      // Queue every pending grant for this blog, not only rows inserted under
+      // the current bundle period. A payment verified just before a bundle
+      // rotation must still ride the next bulletin instead of staying pending
+      // forever and forcing a duplicate bulletin every cycle.
       this.db.prepare(`
-        UPDATE grants SET state = 'queued', bulletin_id = ?, seq = ?, updated_at = ?
-        WHERE blog = ? AND period = ? AND state = 'pending'
-      `).run(bulletinId, input.seq, stamp, input.blog, input.period);
+        UPDATE grants SET state = 'queued', bulletin_id = ?, seq = ?, period = ?, updated_at = ?
+        WHERE blog = ? AND state = 'pending' AND expires > ?
+      `).run(bulletinId, input.seq, input.period, stamp, input.blog, stamp);
       return bulletinId;
     });
   }
@@ -426,6 +447,31 @@ export class RelayDatabase {
       .run(String(error).slice(0, 1_000), now.toISOString(), bulletinId);
   }
 
+  /**
+   * Abandon an unfinished bulletin and put its grants back in the pending
+   * queue. Used when a bundle period rotates before an in-flight bulletin is
+   * broadcast: the old manifest was sealed with the old ring and must be
+   * replaced, not published.
+   */
+  failAndRequeueBulletin (bulletinId: number, error: string, now = new Date()): void {
+    const stamp = now.toISOString();
+    const message = String(error).slice(0, 1_000);
+    this.transaction(() => {
+      this.db.prepare(`
+        UPDATE bulletins SET state = 'failed', error = ?, updated_at = ?
+        WHERE id = ? AND state IN ('signed','publishing')
+      `).run(message, stamp, bulletinId);
+      this.db.prepare(`
+        UPDATE grants SET state = 'pending', bulletin_id = NULL, seq = NULL, updated_at = ?
+        WHERE bulletin_id = ? AND state = 'queued'
+      `).run(stamp, bulletinId);
+      this.db.prepare(`
+        UPDATE outbox SET state = 'failed', last_error = ?, updated_at = ?
+        WHERE bulletin_id = ? AND state = 'pending'
+      `).run(message, stamp, bulletinId);
+    });
+  }
+
   getBulletin (id: number): BulletinRow | null {
     return (this.db.prepare('SELECT * FROM bulletins WHERE id = ?').get(id) as unknown as BulletinRow | undefined) ?? null;
   }
@@ -458,6 +504,7 @@ export class RelayDatabase {
     pendingGrants: number;
     queuedGrants: number;
     grantedGrants: number;
+    failedGrants: number;
     pendingOutbox: number;
     lastBulletin: BulletinRow | null;
   } {
@@ -471,6 +518,7 @@ export class RelayDatabase {
       pendingGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'pending'"),
       queuedGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'queued'"),
       grantedGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'granted'"),
+      failedGrants: count("SELECT COUNT(*) AS n FROM grants WHERE blog = ? AND state = 'failed'"),
       pendingOutbox: count(`
         SELECT COUNT(*) AS n FROM outbox o JOIN bulletins b ON b.id = o.bulletin_id
         WHERE b.blog = ? AND o.state = 'pending'

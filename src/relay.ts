@@ -36,7 +36,7 @@ import { newestReplyBulletin, planRelayCleanup } from './cleanup.js';
 import { readerDevicesForAccount } from './devices.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
-import type { HiveClient, HiveContent } from './hive.js';
+import type { HiveAccount, HiveClient, HiveContent } from './hive.js';
 import type { Logger } from './logger.js';
 import {
   currentPeriod,
@@ -46,6 +46,7 @@ import {
   isHiveAccount,
   normalizeAccount,
   parseProductPost,
+  parseVaultMemo,
   verifyPayment,
   type PaymentPlan,
   type VerifiedPayment
@@ -57,6 +58,17 @@ const HISTORY_HIGH = 2 ** 19 + 2 ** 20;
 const PRODUCT_CACHE_MS = 60_000;
 const DEVICE_CACHE_MS = 5 * 60_000;
 const ACCOUNT_BATCH = 100;
+/** One-row probe keeps idle polls tiny; a full page is fetched only on activity. */
+const HISTORY_PROBE_LIMIT = 1;
+/** Cap the first active page so a single payment does not pull a 1,000-row page. */
+const HISTORY_ACTIVE_LIMIT = 100;
+/** A forced certificate check is coalesced for this long within one issuance. */
+const CERTIFICATE_FORCE_CHECK_MS = 5_000;
+/** RC is advisory in status; no need to ask a node every cycle. */
+const RC_CHECK_MS = 5 * 60_000;
+/** lastBlock/lastPollAt are useful across restarts but not worth a write per poll. */
+const META_PERSIST_MS = 60_000;
+const MAX_BACKOFF_MS = 60_000;
 
 export interface RelayClock {
   now(): number;
@@ -97,6 +109,7 @@ export interface RelayStatus {
   pendingGrants: number;
   queuedGrants: number;
   grantedGrants: number;
+  failedGrants: number;
   pendingOutbox: number;
   errors: number;
   warnings: string[];
@@ -130,6 +143,9 @@ export class Relay {
   private certificateHashValue = '';
   private certificateReason = 'not-checked';
   private certificateCheckedAt = 0;
+  private lastCertificateFetchAt = 0;
+  private lastRcCheckAt = 0;
+  private lastMetaPersist = new Map<string, number>();
   private productCache: ProductCache | null = null;
   private deviceCache = new Map<string, { expires: number; keys: string[] }>();
   private relayPublicKey = '';
@@ -158,7 +174,15 @@ export class Relay {
     this.readFile = deps.readFile ?? ((path: string) => readFileSync(path, 'utf8'));
     this.sign = deps.sign ?? signPostingPayload;
     this.verify = deps.verify ?? verifyPostingSignature;
-    if (this.secrets.postingWif) this.relayPublicKey = publicKeyForWif(this.secrets.postingWif);
+    if (this.secrets.postingWif) {
+      try {
+        this.relayPublicKey = publicKeyForWif(this.secrets.postingWif);
+      } catch {
+        // Keep construction usable so doctor can report the key as a failed
+        // check; run() re-derives it and refuses to start.
+        this.relayPublicKey = '';
+      }
+    }
   }
 
   /** Decrypt the relay bundle into memory. Called by run/doctor and tests. */
@@ -212,12 +236,24 @@ export class Relay {
     if (!force && this.certificateCheckedAt && now - this.certificateCheckedAt < this.config.bulletin.certificateCheckMs) {
       return this.certificateReason === 'ok';
     }
+    // A forced check is a revocation gate. Coalesce repeated gates inside one
+    // issuance so a multi-part bulletin does not turn into one account lookup
+    // per signature, while still revalidating every few seconds.
+    if (force && this.lastCertificateFetchAt && now - this.lastCertificateFetchAt < CERTIFICATE_FORCE_CHECK_MS) {
+      return this.certificateReason === 'ok';
+    }
     this.certificateCheckedAt = now;
+    this.lastCertificateFetchAt = now;
     try {
-      const [creator, relayAccount] = await Promise.all([
-        this.hive.getAccount(this.config.blog),
-        this.hive.getAccount(this.config.relayAccount)
-      ]);
+      // One request for both accounts instead of two sequential round trips.
+      const rows = await this.hive.getAccounts([this.config.blog, this.config.relayAccount]);
+      const byName = new Map<string, HiveAccount>();
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const name = normalizeAccount(row?.name);
+        if (name) byName.set(name, row);
+      }
+      const creator = byName.get(normalizeAccount(this.config.blog)) ?? null;
+      const relayAccount = byName.get(normalizeAccount(this.config.relayAccount)) ?? null;
       if (!creator) {
         this.setCertificateFailure('creator-missing', null);
         return false;
@@ -242,13 +278,17 @@ export class Relay {
       });
       if (!result.ok) {
         this.setCertificateFailure(result.reason, result.certificate ?? null, result.hash);
-        this.db.cacheCertificate(this.config.blog, cert, result.hash || '', false, result.reason, new Date(now));
+        if (!this.config.dryRun) {
+          this.db.cacheCertificate(this.config.blog, cert, result.hash || '', false, result.reason, new Date(now));
+        }
         return false;
       }
       this.certificate = result.certificate!;
       this.certificateHashValue = result.hash!;
       this.certificateReason = 'ok';
-      this.db.cacheCertificate(this.config.blog, cert, result.hash!, true, '', new Date(now));
+      if (!this.config.dryRun) {
+        this.db.cacheCertificate(this.config.blog, cert, result.hash!, true, '', new Date(now));
+      }
       return true;
     } catch (error) {
       this.recordError(error);
@@ -301,7 +341,7 @@ export class Relay {
       const lib = Number(props.last_irreversible_block_num);
       if (Number.isFinite(head) && head > 0) {
         this.lastBlock = head;
-        this.db.setMeta('lastBlock', String(head));
+        this.persistMeta('lastBlock', String(head));
       }
       if (Number.isFinite(lib) && lib > 0) this.lastIrreversibleBlock = lib;
     } catch {
@@ -310,12 +350,20 @@ export class Relay {
   }
 
   private async refreshRelayRc (): Promise<void> {
+    const now = this.clock.now();
+    if (this.lastRcCheckAt && now - this.lastRcCheckAt < RC_CHECK_MS) return;
+    this.lastRcCheckAt = now;
     try {
       const rows = await this.hive.findRcAccounts([this.config.relayAccount]);
       const row = rows[0];
       if (!row) return;
       const rc = Number((row.rc_manabar as { current_mana?: unknown } | undefined)?.current_mana ?? row.rc_current_mana ?? NaN);
-      const maxRc = Number((row.rc_manabar as { max_mana?: unknown } | undefined)?.max_mana ?? row.rc_max_mana ?? NaN);
+      // rc_api returns `max_rc` at the row level; some older nodes also expose
+      // `max_mana` inside the manabar. Accept both rather than silently losing
+      // the low-RC warning.
+      const maxRc = Number(
+        (row.rc_manabar as { max_mana?: unknown } | undefined)?.max_mana ?? row.max_rc ?? row.rc_max_mana ?? NaN
+      );
       this.relayRc = {
         rc: Number.isFinite(rc) ? rc : null,
         maxRc: Number.isFinite(maxRc) ? maxRc : null
@@ -323,6 +371,16 @@ export class Relay {
     } catch {
       // RC is advisory in status; absence is not a stop condition.
     }
+  }
+
+  /** Persist advisory state at most once per interval to avoid a write per poll. */
+  private persistMeta (key: string, value: string, minIntervalMs = META_PERSIST_MS): void {
+    const now = this.clock.now();
+    const last = this.lastMetaPersist.get(key) ?? 0;
+    if (last && now >= last && now - last < minIntervalMs) return;
+    this.lastMetaPersist.set(key, now);
+    if (this.config.dryRun) return;
+    this.db.setMeta(key, value);
   }
 
   private setCursor (value: number): void {
@@ -338,40 +396,42 @@ export class Relay {
 
   /**
    * Require the configured confirmation depth and, when opted in, the node's
-   * irreversible block. Older transactions whose block lookup is no longer
+   * irreversible block. Account history rows carry their block, so the common
+   * path needs no extra transaction lookup; the lookup is only a fallback for
+   * rows that omit it. Older transactions whose block lookup is no longer
    * available are accepted only after a conservative age fallback.
    */
-  private async isConfirmed (txid: string, timestamp: string): Promise<boolean> {
-    // Virtual recurring fills have no transaction id, so the block is encoded
-    // in the synthetic id. Check depth directly instead of waiting for the
-    // ten-minute age fallback.
-    const virtual = /^virtual:(\d+):(\d+)$/.exec(txid);
-    if (virtual && this.lastBlock > 0) {
-      const block = Number(virtual[1]);
+  private async isConfirmed (payment: Pick<VerifiedPayment, 'txid' | 'timestamp' | 'block'>): Promise<boolean> {
+    const checkDepth = (block: number): boolean => {
+      if (this.lastBlock <= 0) return false;
       const depth = this.lastBlock - block;
       if (depth < this.config.hive.confirmations) return false;
-      if (this.config.hive.requireIrreversible &&
-        this.lastIrreversibleBlock > 0 &&
-        block > this.lastIrreversibleBlock) return false;
+      if (this.config.hive.requireIrreversible) {
+        // Fail closed: without a current last-irreversible block we cannot
+        // prove finality.
+        if (this.lastIrreversibleBlock <= 0 || block > this.lastIrreversibleBlock) return false;
+      }
       return true;
+    };
+
+    // History rows already tell us which block included the operation. Virtual
+    // recurring fills also encode that block in the synthetic id.
+    const virtual = /^virtual:(\d+):(\d+)$/.exec(payment.txid);
+    const knownBlock = payment.block ?? (virtual ? Number(virtual[1]) : 0);
+    if (Number.isInteger(knownBlock) && knownBlock > 0 && this.lastBlock > 0) {
+      return checkDepth(knownBlock);
     }
+
     if (this.lastBlock > 0) {
       try {
-        const transaction = await this.hive.getTransaction(txid);
+        const transaction = await this.hive.getTransaction(payment.txid);
         const block = Number(transaction?.block_num);
-        if (Number.isFinite(block) && block > 0) {
-          const depth = this.lastBlock - block;
-          if (depth < this.config.hive.confirmations) return false;
-          if (this.config.hive.requireIrreversible &&
-            this.lastIrreversibleBlock > 0 &&
-            block > this.lastIrreversibleBlock) return false;
-          return true;
-        }
+        if (Number.isFinite(block) && block > 0) return checkDepth(block);
       } catch {
         // Fall through to the age fallback; the node may not retain old txids.
       }
     }
-    const time = Date.parse(timestamp);
+    const time = Date.parse(payment.timestamp);
     if (!Number.isFinite(time)) return false;
     const minimumAge = Math.max(
       10 * 60_000,
@@ -380,14 +440,35 @@ export class Relay {
     return this.clock.now() - time >= minimumAge;
   }
 
+  private notePoll (): void {
+    this.lastPollAt = new Date(this.clock.now()).toISOString();
+    this.persistMeta(`lastPollAt:${this.config.blog}`, this.lastPollAt);
+  }
+
   /**
-   * Poll filtered account history. Older pages are only marked consumed when
-   * every new row in them has been examined; a page-cap stop keeps the cursor
-   * just above the oldest fetched row for the next cycle.
+   * Poll filtered account history. A one-row probe first asks whether any new
+   * matching history exists at all, so an idle relay transfers a single row
+   * per cycle instead of a full page. Older pages are only marked consumed
+   * when every new row in them has been examined; a page-cap stop leaves the
+   * cursor just above the oldest fetched row and bounds the scan for the cycle.
    */
   async pollPayments (): Promise<{ inserted: number; scanned: number; truncated: boolean }> {
-    const plan = await this.getPlan();
     const cursor = this.getCursor();
+
+    // The newest matching row is all we need to prove there is nothing new.
+    // Positive history indexes only move forward, so an index at or below the
+    // cursor means no matching operation has arrived since the last cycle.
+    const probe = await this.hive.getAccountHistoryFiltered(
+      this.config.blog, -1, HISTORY_PROBE_LIMIT, HISTORY_LOW, HISTORY_HIGH
+    );
+    const probeIndex = Array.isArray(probe[0]) ? Number(probe[0][0]) : NaN;
+    if (!probe.length || (Number.isInteger(probeIndex) && probeIndex <= cursor)) {
+      this.notePoll();
+      return { inserted: 0, scanned: 0, truncated: false };
+    }
+
+    // The product is only needed for a row that looks like a Vault payment.
+    let plan: PaymentPlan | null = null;
     let from = -1;
     let oldestFetched = Number.POSITIVE_INFINITY;
     let maxIndex = cursor;
@@ -395,13 +476,18 @@ export class Relay {
     let complete = false;
     let inserted = 0;
     let deferredIndex = Number.POSITIVE_INFINITY;
-    const known = this.db.knownTxids(this.config.blog);
+    // Only this cycle's txids need replay protection; the grants table is the
+    // durable guard and loading every historical txid on every poll does not
+    // scale with subscriber count.
+    const known = new Set<string>();
 
+    const firstPageLimit = Math.min(this.config.hive.historyLimit, HISTORY_ACTIVE_LIMIT);
     for (let page = 0; page < this.config.hive.historyPages; page++) {
+      const limit = page === 0 ? firstPageLimit : this.config.hive.historyLimit;
       const rows = await this.hive.getAccountHistoryFiltered(
         this.config.blog,
         from,
-        this.config.hive.historyLimit,
+        limit,
         HISTORY_LOW,
         HISTORY_HIGH
       );
@@ -420,6 +506,11 @@ export class Relay {
         const record = historyRecord(row);
         if (!record) continue;
         if (record.op[0] !== 'transfer' && record.op[0] !== 'fill_recurrent_transfer') continue;
+        // Cheap local filters first: an unrelated inbound transfer must not
+        // require the chain product post (or stall polling if it is missing).
+        if (normalizeAccount(record.op[1].to) !== this.config.blog) continue;
+        if (!parseVaultMemo(record.op[1].memo)) continue;
+        plan ??= await this.getPlan();
         const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
         if (!payment.ok) {
           if (payment.code !== 'duplicate' && payment.code !== 'not-payment') {
@@ -435,7 +526,7 @@ export class Relay {
           this.logger.debug('Creator self-payment skipped.', { txid: payment.txid });
           continue;
         }
-        if (!(await this.isConfirmed(payment.txid, payment.timestamp))) {
+        if (!(await this.isConfirmed(payment))) {
           const index = Array.isArray(row) ? Number(row[0]) : NaN;
           if (Number.isInteger(index)) deferredIndex = Math.min(deferredIndex, index);
           this.logger.debug('Payment is waiting for confirmations.', { txid: payment.txid });
@@ -453,15 +544,15 @@ export class Relay {
           expires,
           payment
         }, new Date(this.clock.now()));
+        known.add(payment.txid);
         if (isNew) {
-          known.add(payment.txid);
           inserted++;
           this.lastPaymentAt = new Date(payment.timestamp).toISOString();
           this.db.setMeta(`lastPaymentAt:${this.config.blog}`, this.lastPaymentAt);
           this.logger.info('Verified payment queued.', { txid: payment.txid, type: payment.type, expires });
         }
       }
-      if (rows.length < this.config.hive.historyLimit) {
+      if (rows.length < limit) {
         complete = true;
         break;
       }
@@ -484,8 +575,7 @@ export class Relay {
       this.setCursor(oldestFetched - 1);
     }
 
-    this.lastPollAt = new Date(this.clock.now()).toISOString();
-    this.db.setMeta(`lastPollAt:${this.config.blog}`, this.lastPollAt);
+    this.notePoll();
     return { inserted, scanned, truncated: !complete };
   }
 
@@ -520,6 +610,11 @@ export class Relay {
   /** Cached reader device keys for active subscriber accounts. */
   private async registeredDevices (accounts: string[]): Promise<Map<string, string[]>> {
     const now = this.clock.now();
+    if (this.deviceCache.size > 2_000) {
+      for (const [account, entry] of this.deviceCache) {
+        if (entry.expires <= now) this.deviceCache.delete(account);
+      }
+    }
     const out = new Map<string, string[]>();
     const missing: string[] = [];
     for (const account of accounts) {
@@ -611,8 +706,8 @@ export class Relay {
   }
 
   /** Build entries from active payments plus registered reader devices. */
-  private async buildEntries (): Promise<BulletinEntry[]> {
-    const nowIso = new Date(this.clock.now()).toISOString();
+  private async buildEntries (nowMs = this.clock.now()): Promise<BulletinEntry[]> {
+    const nowIso = new Date(nowMs).toISOString();
     const rows = this.db.activeReaderAccounts(this.config.blog, nowIso);
     const readers = new Map<string, string>();
     const accounts = [...new Set(rows.map(row => row.account).filter(Boolean))];
@@ -660,13 +755,22 @@ export class Relay {
     if (!this.bundle) throw new Error('The relay bundle is locked.');
     if (!this.bundleIsCurrent()) return { issued: false };
     if (this.db.unfinishedBulletin(this.config.blog)) return { issued: false };
+    // Retire grants whose access window elapsed while waiting for confirmation
+    // or a stalled outbox; otherwise they would trigger a bulletin every cycle.
+    const now = new Date(this.clock.now());
+    const expired = this.db.expirePendingGrants(this.config.blog, now.toISOString());
+    if (expired) {
+      this.logger.info('Retired expired pending grants.', { count: expired });
+    }
     const pending = this.db.pendingGrants(this.config.blog);
     if (!pending.length) return { issued: false };
     if (!(await this.checkCertificate(true))) return { issued: false };
 
     const period = this.bundle.period;
     const seq = await this.nextSeq(period);
-    const entries = await this.buildEntries();
+    // Use the same instant as expirePendingGrants so a grant cannot fall
+    // between "still active" and "included in the bulletin".
+    const entries = await this.buildEntries(now.getTime());
     const latest = this.db.latestBulletin(this.config.blog, period);
     let latestManifest: Record<string, unknown> | null = null;
     if (latest) {
@@ -803,7 +907,7 @@ export class Relay {
         object: shard.object
       })),
       ops
-    }, new Date(this.clock.now()));
+    }, now);
     this.logger.info('Signed delegated bulletin queued.', {
       seq,
       permlink: base,
@@ -972,21 +1076,66 @@ export class Relay {
   async reconcile (): Promise<void> {
     const unfinished = this.db.unfinishedBulletin(this.config.blog);
     if (!unfinished) return;
+    if (this.bundle && (unfinished.period !== this.bundle.period ||
+      (unfinished.ring_id && unfinished.ring_id !== this.ringId))) {
+      // The manifest was sealed with an older ring/period. Publishing it would
+      // grant access to the wrong content key, so requeue its grants for a
+      // fresh bulletin.
+      this.db.failAndRequeueBulletin(
+        unfinished.id,
+        `bundle changed (period ${unfinished.period} -> ${this.bundle.period}, ring ${unfinished.ring_id || '?'} -> ${this.ringId})`,
+        new Date(this.clock.now())
+      );
+      this.logger.warn('Discarded an unfinished bulletin signed for an earlier bundle; grants will be reissued.', {
+        id: unfinished.id,
+        seq: unfinished.seq,
+        bulletinPeriod: unfinished.period,
+        bundlePeriod: this.bundle.period,
+        bulletinRing: unfinished.ring_id,
+        bundleRing: this.ringId
+      });
+      return;
+    }
+    // Never mark grants granted with a manifest signed by a revoked/expired
+    // delegation: readers would reject it. Wait for a usable certificate, and
+    // discard the manifest if the certificate itself changed.
+    if (!(await this.checkCertificate(true))) {
+      this.logger.warn('Unfinished bulletin left queued until the certificate is usable.', {
+        id: unfinished.id,
+        reason: this.certificateReason
+      });
+      return;
+    }
+    let manifest: Record<string, unknown> | null = null;
+    try { manifest = JSON.parse(unfinished.manifest_json) as Record<string, unknown>; } catch { manifest = null; }
+    const certHash = isPlainObject(manifest?.delegation) ? String(manifest.delegation.certHash || '') : '';
+    if (certHash && this.certificateHashValue && certHash !== this.certificateHashValue) {
+      this.db.failAndRequeueBulletin(
+        unfinished.id,
+        `certificate changed (${certHash} -> ${this.certificateHashValue})`,
+        new Date(this.clock.now())
+      );
+      this.logger.warn('Discarded an unfinished bulletin signed for an earlier certificate; grants will be reissued.', {
+        id: unfinished.id,
+        seq: unfinished.seq
+      });
+      return;
+    }
     this.logger.info('Reconciling unfinished bulletin.', { id: unfinished.id, seq: unfinished.seq, state: unfinished.state });
     await this.publishBulletin(unfinished.id);
   }
 
   /** One full cycle. Returns a summary suitable for logs/tests. */
   async cycle (): Promise<{ payment: Awaited<ReturnType<Relay['pollPayments']>>; issue: Awaited<ReturnType<Relay['issuePending']>> }> {
-    await this.refreshHead();
-    await this.checkCertificate();
+    // Head and certificate are independent reads; overlap them.
+    await Promise.all([this.refreshHead(), this.checkCertificate()]);
     await this.reconcile();
     if (!this.bundleIsCurrent()) {
       this.logger.warn('Relay bundle period is stale; payments and issuance are paused.', {
         bundlePeriod: this.bundle?.period || '',
         currentPeriod: currentPeriod(this.clock.now())
       });
-      this.lastPollAt = new Date(this.clock.now()).toISOString();
+      this.notePoll();
       return {
         payment: { inserted: 0, scanned: 0, truncated: false },
         issue: { issued: false }
@@ -998,7 +1147,9 @@ export class Relay {
     if (now - this.lastCleanupAt >= 60 * 60 * 1000) {
       this.lastCleanupAt = now;
       try {
-        await this.cleanupOldComments(currentPeriod(now));
+        // Follow the period the relay actually issues under; with
+        // allowStaleBundle that can differ from the calendar month.
+        await this.cleanupOldComments(this.bundle?.period || currentPeriod(now));
       } catch (error) {
         this.recordError(error);
         this.logger.warn('Relay comment cleanup failed.', {
@@ -1035,20 +1186,39 @@ export class Relay {
     const plan = await this.getPlan(true);
     if (!(await this.checkCertificate(true))) throw new Error(`Certificate is not usable: ${this.certificateReason}`);
     const cursor = this.getCursor();
-    const rows = await this.hive.getAccountHistoryFiltered(
-      this.config.blog, -1, this.config.hive.historyLimit, HISTORY_LOW, HISTORY_HIGH
+    const probe = await this.hive.getAccountHistoryFiltered(
+      this.config.blog, -1, HISTORY_PROBE_LIMIT, HISTORY_LOW, HISTORY_HIGH
     );
-    const known = this.db.knownTxids(this.config.blog);
+    const probeIndex = Array.isArray(probe[0]) ? Number(probe[0][0]) : NaN;
+    const hasNewRows = probe.length > 0 && (!Number.isInteger(probeIndex) || probeIndex > cursor);
+    const rows = hasNewRows
+      ? await this.hive.getAccountHistoryFiltered(
+        this.config.blog,
+        -1,
+        Math.min(this.config.hive.historyLimit, HISTORY_ACTIVE_LIMIT),
+        HISTORY_LOW,
+        HISTORY_HIGH
+      )
+      : [];
+    const known = new Set<string>();
     const payments: VerifiedPayment[] = [];
     const seenReaders = new Map<string, string>();
     for (const row of rows) {
       const index = Array.isArray(row) ? Number(row[0]) : NaN;
       if (Number.isInteger(index) && index <= cursor) continue;
+      const record = historyRecord(row);
+      if (!record) continue;
+      if (record.op[0] !== 'transfer' && record.op[0] !== 'fill_recurrent_transfer') continue;
+      if (normalizeAccount(record.op[1].to) !== this.config.blog) continue;
+      if (!parseVaultMemo(record.op[1].memo)) continue;
       const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
       if (!payment.ok || payment.giftFor) continue;
-      if (!(await this.isConfirmed(payment.txid, payment.timestamp))) continue;
+      if (!(await this.isConfirmed(payment))) continue;
       const expires = grantExpiry(payment, plan);
       if (!expires || Date.parse(expires) <= this.clock.now()) continue;
+      // Dry run starts from the same cursor as a real cycle; skip anything the
+      // durable grants table already owns without loading all historical txids.
+      if (this.db.hasTxid(payment.txid)) continue;
       known.add(payment.txid);
       payments.push(payment);
       const existing = seenReaders.get(payment.readerKey);
@@ -1187,6 +1357,11 @@ export class Relay {
       warnings.push('relay-rc-low');
     }
     if (counts.pendingOutbox > 0) warnings.push('outbox-pending');
+    if (bundleCurrent && certificateValid && this.lastPollAt) {
+      const age = this.clock.now() - Date.parse(this.lastPollAt);
+      const staleAfter = Math.max(60_000, this.config.hive.pollIntervalMs * 6);
+      if (Number.isFinite(age) && age > staleAfter) warnings.push('poll-stalled');
+    }
     return {
       ok: certificateValid && bundleCurrent,
       id: this.config.id,
@@ -1210,6 +1385,7 @@ export class Relay {
       pendingGrants: counts.pendingGrants,
       queuedGrants: counts.queuedGrants,
       grantedGrants: counts.grantedGrants,
+      failedGrants: counts.failedGrants,
       pendingOutbox: counts.pendingOutbox,
       errors: this.errors,
       warnings,
@@ -1231,11 +1407,30 @@ export class Relay {
     this.logger.info('Relay starting.', { blog: this.config.blog, relayAccount: this.config.relayAccount, dryRun: this.config.dryRun });
 
     const wait = (ms: number): Promise<void> => new Promise(resolve => {
+      if (this.stopped) {
+        resolve();
+        return;
+      }
       this.stoppingResolve = resolve;
-      this.timer = setTimeout(resolve, ms);
+      this.timer = setTimeout(() => {
+        this.timer = null;
+        this.stoppingResolve = null;
+        resolve();
+      }, ms);
     });
+    let failures = 0;
+
+    // Spread the first polls of a multi-tenant suite instead of hitting a shared
+    // node with every tenant at once. The steady-state jitter then keeps them
+    // desynchronised.
+    const initialJitter = Math.floor(Math.random() * Math.min(this.config.hive.pollIntervalMs, 5_000));
+    if (initialJitter > 0) {
+      await wait(initialJitter);
+      if (this.stopped) return;
+    }
 
     while (!this.stopped) {
+      let delay = pollDelayMs(0, this.config.hive.pollIntervalMs);
       try {
         if (this.config.dryRun) {
           const result = await this.dryRunCycle();
@@ -1258,12 +1453,19 @@ export class Relay {
             });
           }
         }
+        failures = 0;
       } catch (error) {
+        failures++;
+        delay = pollDelayMs(failures, this.config.hive.pollIntervalMs);
         this.recordError(error);
-        this.logger.error('Relay cycle failed; backing off.', { error: (error as Error)?.message || 'unknown' });
+        this.logger.error('Relay cycle failed; backing off.', {
+          error: (error as Error)?.message || 'unknown',
+          failures,
+          delayMs: delay
+        });
       }
       if (this.stopped) break;
-      await wait(this.config.hive.pollIntervalMs);
+      await wait(delay);
     }
   }
 
@@ -1271,16 +1473,39 @@ export class Relay {
     this.stopped = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.stoppingResolve?.();
+    const resolve = this.stoppingResolve;
     this.stoppingResolve = null;
+    resolve?.();
   }
 
   shutdown (): void {
     this.stop();
+    // Flush the last throttled advisory values so a quick restart starts from
+    // the most recent known head/poll time.
+    try {
+      if (this.lastBlock > 0) this.db.setMeta('lastBlock', String(this.lastBlock));
+      if (this.lastPollAt) this.db.setMeta(`lastPollAt:${this.config.blog}`, this.lastPollAt);
+    } catch {
+      // Shutdown is best effort; the database may already be closing.
+    }
     zeroBundlePlaintext(this.bundle);
     this.bundle = null;
     this.certificate = null;
   }
+}
+
+/** Capped exponential backoff with jitter, also used to desynchronise polls. */
+export function pollDelayMs (
+  failures: number,
+  baseMs: number,
+  maxMs = MAX_BACKOFF_MS,
+  random: () => number = Math.random
+): number {
+  const base = Math.max(1, Number(baseMs) || 1_000);
+  if (failures <= 0) return Math.round(base * (0.9 + random() * 0.2));
+  const exponential = base * 2 ** Math.min(failures, 6);
+  const capped = Math.min(Math.max(base, maxMs), exponential);
+  return Math.round(capped * (0.85 + random() * 0.3));
 }
 
 /** Compare a fetched bulletin with the relay's own signed manifest (test helper). */

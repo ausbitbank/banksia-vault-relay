@@ -112,13 +112,15 @@ export async function readRelayCapacity (
   account: string,
   options: { shards?: number } = {}
 ): Promise<RelayAccountStatus['capacity']> {
-  const [rows, globals, stats] = await Promise.all([
+  const [rows, globals, stats, rc] = await Promise.all([
     hive.getAccounts([account]),
     hive.getDynamicGlobalProperties(),
-    hive.rpc<{ rc_stats?: { comment?: number } }>('rc_api.get_rc_stats', {})
+    // RC is advisory: a node without rc_api must not block the whole status
+    // snapshot (portal, version, tenant list) from being published.
+    hive.rpc<{ rc_stats?: { comment?: number } }>('rc_api.get_rc_stats', {}).catch(() => null),
+    hive.findRcAccounts([account]).catch(() => [])
   ]);
   const row = rows[0] || {};
-  const rc = await hive.findRcAccounts([account]);
   const rcRow = (rc[0] || {}) as Record<string, unknown>;
   const commentCost = numeric(stats?.rc_stats?.comment) || DEFAULT_COMMENT_COST;
   return estimateCapacity({

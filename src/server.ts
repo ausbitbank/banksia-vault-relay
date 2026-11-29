@@ -89,6 +89,9 @@ export function prometheusText (status: RelayStatus, uptimeSeconds: number): str
     '# HELP banksia_relay_granted_grants Grants published on chain.',
     '# TYPE banksia_relay_granted_grants counter',
     `banksia_relay_granted_grants ${metricNumber(status.grantedGrants)}`,
+    '# HELP banksia_relay_failed_grants Grants retired without a bulletin (expired or unusable).',
+    '# TYPE banksia_relay_failed_grants counter',
+    `banksia_relay_failed_grants ${metricNumber(status.failedGrants)}`,
     '# HELP banksia_relay_pending_outbox Bulletin comments waiting to broadcast.',
     '# TYPE banksia_relay_pending_outbox gauge',
     `banksia_relay_pending_outbox ${metricNumber(status.pendingOutbox)}`,
@@ -128,6 +131,7 @@ export function prometheusTextRelays (statuses: RelayStatus[], uptimeSeconds: nu
     ['banksia_relay_pending_grants', 'Verified payments waiting for a bulletin.', status => status.pendingGrants],
     ['banksia_relay_queued_grants', 'Grants in a signed but unpublished bulletin.', status => status.queuedGrants],
     ['banksia_relay_granted_grants', 'Grants published on chain.', status => status.grantedGrants],
+    ['banksia_relay_failed_grants', 'Grants retired without a bulletin.', status => status.failedGrants],
     ['banksia_relay_pending_outbox', 'Bulletin comments waiting to broadcast.', status => status.pendingOutbox],
     ['banksia_relay_errors', 'Total cycle errors since start.', status => status.errors],
     ['banksia_relay_warnings', 'Current operational warning count.', status => status.warnings.length],
@@ -154,6 +158,7 @@ export interface MultiRelayStatus {
     pendingGrants: number;
     queuedGrants: number;
     grantedGrants: number;
+    failedGrants: number;
     pendingOutbox: number;
     errors: number;
     warnings: number;
@@ -168,6 +173,7 @@ function combinedStatus (statuses: RelayStatus[]): MultiRelayStatus {
       pendingGrants: statuses.reduce((sum, status) => sum + status.pendingGrants, 0),
       queuedGrants: statuses.reduce((sum, status) => sum + status.queuedGrants, 0),
       grantedGrants: statuses.reduce((sum, status) => sum + status.grantedGrants, 0),
+      failedGrants: statuses.reduce((sum, status) => sum + status.failedGrants, 0),
       pendingOutbox: statuses.reduce((sum, status) => sum + status.pendingOutbox, 0),
       errors: statuses.reduce((sum, status) => sum + status.errors, 0),
       warnings: statuses.reduce((sum, status) => sum + status.warnings.length, 0)

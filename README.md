@@ -57,17 +57,22 @@ empty v2 suite and the relay serves `/health` with `relays: []` until a tenant
 arrives:
 
 ```bash
-node dist/cli.js bootstrap --relay-account <relay-account> --portal-url https://relay.example.com --admin-host 0.0.0.0 --admin-port 8787
+node dist/cli.js bootstrap \
+  --relay-account <relay-account> \
+  --portal-url https://relay.example.com \
+  --admin-host 0.0.0.0 --admin-port 8787
 node dist/cli.js doctor   # passes with zero tenants
 node dist/cli.js run
 ```
 
-The relay checks its HP/RC every 15 minutes (`statusCheckMs`) and writes a
-status snapshot to its own `posting_json_metadata`
+The relay checks each relay account's HP/RC every 15 minutes (`statusCheckMs`)
+and writes a status snapshot to that account's `posting_json_metadata`
 (`banksia.io.vault_relay`) only when something meaningful changes: version,
-restart, tenant count, capacity or relay health. Set `"statusCheckMs": 0` to
-disable it. Readers use the relay account as the source of truth instead of
-polling a URL.
+restart, tenant count, capacity or relay health. Suites with several relay
+accounts publish one snapshot per account, and the suite-level `relayAccount`
+from `bootstrap` keeps its snapshot even when tenants use their own accounts.
+Set `"statusCheckMs": 0` to disable it. Readers use the relay account as the
+source of truth instead of polling a URL.
 
 Every relay must name its public upload portal. `run` refuses to start without
 `portal` in `relay.config.json`; `doctor` reports it as a failed check.
@@ -131,9 +136,10 @@ chmod 644 relay.config.json
 
 The relay deletes its own superseded same-period bulletin, part and shard
 comments after a newer manifest is published. It keeps other periods, the
-current manifest/parts/shards, and any comment with replies or votes. Automatic
-cleanup runs with a 15-minute grace window; `node dist/cli.js cleanup` performs
-an immediate operator-triggered pass.
+current manifest/parts/shards, any comment with replies or votes, and comments
+past Hive's seven-day deletable window. Automatic cleanup runs with a 15-minute
+grace window; `node dist/cli.js cleanup` performs an immediate
+operator-triggered pass.
 
 ## How it works
 
@@ -144,6 +150,8 @@ an immediate operator-triggered pass.
    the chain — never from `blog.vault.price` or a URL.
 4. Poll filtered account history, paginate backwards and wait for the configured
    confirmation depth (one block by default; optional irreversible-block gate).
+   A one-row probe skips full pages while idle, and confirmation reads the block
+   carried by the history row instead of doing a transaction lookup per payment.
 5. Verify recipient, amount, product, reader key, `sub`, one-time 40-day window,
    recurrence and txid uniqueness.
 6. Persist the grant (`txid` primary key) before any chain write.
@@ -161,7 +169,8 @@ an immediate operator-triggered pass.
 
 ## Limits
 
-- One blog per process by default; the state model is keyed by blog.
+- A single process can serve one blog (v1 config) or many (`v2` `relays[]`);
+  SQLite state is keyed by blog and shared by the suite.
 - Text-only Vault; media URLs remain public.
 - No hosting, payment custody, platform balance, relay hot wallet or creator
   active key.
@@ -177,9 +186,9 @@ npm run typecheck
 
 The suite covers v1 crypto vectors, payment verification, certificate
 validation/expiry/scope/revocation, bulletin signatures, multi-part hashes,
-idempotency/replay, crash reconciliation, dry-run, config/secrets and a
-mocked-Hive end-to-end path. A live smoke requires an operator-approved test
-blog and a small real payment.
+idempotency/replay, crash reconciliation, dry-run, config/secrets, idle-history
+probing, block-based confirmation, backoff and a mocked-Hive end-to-end path. A
+live smoke requires an operator-approved test blog and a small real payment.
 
 ## License
 

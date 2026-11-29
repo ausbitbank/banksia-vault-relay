@@ -7,8 +7,7 @@
 import { readFileSync, statSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isPlainObject } from './crypto.js';
-import { isHiveAccount, parseProductRef } from './payments.js';
-import { isHivePublicKey } from './signing.js';
+import { parseProductRef } from './payments.js';
 
 export interface HiveNodesConfig {
   nodes: string[];
@@ -258,6 +257,10 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     // A managed host starts with no tenants and lets the upload worker add
     // them. Normalize the suite-level settings through a throwaway relay so
     // hive/admin defaults stay identical to a populated config.
+    const emptyRelayAccount = String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase();
+    if (emptyRelayAccount && !HIVE_ACCOUNT_RE.test(emptyRelayAccount)) {
+      throw new Error('The suite relayAccount must be a valid Hive account.');
+    }
     const defaults = normalizeConfig({
       ...raw,
       v: 1,
@@ -283,13 +286,22 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
       dryRun: defaults.dryRun,
       portal: validPortal(raw.portal),
       statusCheckMs: statusCheckInterval(raw.statusCheckMs ?? raw.statusPublishMs),
-      relayAccount: HIVE_ACCOUNT_RE.test(String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase())
-        ? String(raw.relayAccount || raw.relay_account).trim().toLowerCase()
-        : '',
+      relayAccount: emptyRelayAccount,
       relays
     };
   }
   const first = relays[0]!;
+  // A managed host may bootstrap with a provider relay account and later add
+  // tenants that use their own relay accounts. Keep the suite-level account so
+  // its public status snapshot keeps being maintained, and fall back to the
+  // first tenant for an ordinary single-relay config.
+  const declaredRelayAccount = String(raw.relayAccount || raw.relay_account || '').trim().toLowerCase();
+  if (declaredRelayAccount && !HIVE_ACCOUNT_RE.test(declaredRelayAccount)) {
+    throw new Error('The suite relayAccount must be a valid Hive account.');
+  }
+  if (declaredRelayAccount && blogs.has(declaredRelayAccount)) {
+    throw new Error('The suite relayAccount must not be a creator blog.');
+  }
   return {
     v: 2,
     dataDir: first.dataDir,
@@ -300,7 +312,7 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     dryRun: first.dryRun,
     portal: validPortal(raw.portal) || first.portal,
     statusCheckMs: statusCheckInterval(raw.statusCheckMs ?? raw.statusPublishMs),
-    relayAccount: first.relayAccount,
+    relayAccount: declaredRelayAccount || first.relayAccount,
     relays
   };
 }

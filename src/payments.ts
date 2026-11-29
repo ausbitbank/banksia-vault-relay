@@ -35,6 +35,8 @@ export interface VerifiedPayment {
   reason: string;
   txid: string;
   timestamp: string;
+  /** Block that included the payment, when the history row carries it. */
+  block: number | null;
   readerKey: string;
   rkt?: string;
   sub: string;
@@ -198,6 +200,7 @@ export interface HistoryRecord {
   timestamp: string;
   txid: string;
   index?: number;
+  block?: number;
 }
 
 const ZERO_TXID_RE = /^0+$/;
@@ -221,6 +224,11 @@ function historyTxid (record: Record<string, unknown>, fallback = ''): string {
   return '';
 }
 
+function blockNumber (record: Record<string, unknown>): number | undefined {
+  const block = Number(record.block);
+  return Number.isInteger(block) && block > 0 ? block : undefined;
+}
+
 export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id?: string } = {}): HistoryRecord | null {
   if (Array.isArray(row) && row.length >= 2 && isPlainObject(row[1]) && Array.isArray(row[1].op)) {
     const record = row[1] as Record<string, unknown>;
@@ -229,7 +237,8 @@ export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id
       op: [String(op[0] || ''), (op[1] || {}) as Record<string, unknown>],
       timestamp: String(record.timestamp || ''),
       txid: historyTxid(record),
-      index: Number.isInteger(row[0]) ? Number(row[0]) : undefined
+      index: Number.isInteger(row[0]) ? Number(row[0]) : undefined,
+      block: blockNumber(record)
     };
   }
   if (Array.isArray(row) && typeof row[0] === 'string' && isPlainObject(row[1])) {
@@ -243,7 +252,8 @@ export function historyRecord (row: unknown, extra: { timestamp?: string; trx_id
     return {
       op: [String(row.op[0] || ''), (row.op[1] || {}) as Record<string, unknown>],
       timestamp: String(row.timestamp || ''),
-      txid: historyTxid(row)
+      txid: historyTxid(row),
+      block: blockNumber(row)
     };
   }
   return null;
@@ -263,6 +273,7 @@ function empty (record: HistoryRecord | null): VerifiedPayment {
     reason: '',
     txid: record?.txid || '',
     timestamp: record?.timestamp || '',
+    block: record?.block ?? null,
     readerKey: '',
     sub: '',
     plan: '',
@@ -359,7 +370,10 @@ export async function verifyPayment (
     code: 'ok',
     reason: '',
     txid,
-    timestamp: String(record.timestamp),
+    // Normalise Hive's zone-less timestamp once so every later Date.parse
+    // (confirmations, lastPaymentAt, expiry) uses the same UTC instant.
+    timestamp: new Date(time).toISOString(),
+    block: record.block ?? null,
     readerKey: memo.banksia.reader_key,
     sub: memo.banksia.sub,
     plan: memo.banksia.plan,

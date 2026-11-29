@@ -108,6 +108,21 @@ describe('relay comment cleanup', () => {
     expect(plan.counts).toEqual({ bulletin: 1, shard: 2 });
   });
 
+  it('keeps comments past the seven-day deletable window', () => {
+    const plan = planRelayCleanup({
+      replies: [
+        reply({ permlink: 'vault-2026-11-1', seq: 1, created: '2026-11-20T12:00:00Z' })
+      ],
+      current: { v: 1, seq: 2 },
+      currentPermlink: 'vault-2026-11-2',
+      blog: BLOG,
+      period: PERIOD,
+      signer: RELAY,
+      now: NOW
+    });
+    expect(plan.deletions).toEqual([]);
+  });
+
   it('finds the newest manifest even when a reused permlink has an old suffix', () => {
     const newest = newestReplyBulletin([
       reply({ permlink: 'vault-2026-11-1', seq: 1 }),

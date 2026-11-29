@@ -1,9 +1,10 @@
 services:
   relay:
     build: .
-    image: ghcr.io/ausbitbank/banksia-vault-relay:0.1.0
+    image: ghcr.io/ausbitbank/banksia-vault-relay:latest
     container_name: banksia-vault-relay
     restart: unless-stopped
+    stop_grace_period: 40s
     read_only: true
     user: "10001:10001"
     cap_drop: ["ALL"]

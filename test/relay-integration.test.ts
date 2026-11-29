@@ -6,6 +6,7 @@ import {
   openKeyring,
   openRelayBundle,
   parseRelayCertificate,
+  pollDelayMs,
   Relay,
   relayCertificateFromAccount,
   RelayDatabase,
@@ -33,22 +34,29 @@ class MockHive {
   posts = new Map<string, Record<string, unknown>>();
   history: unknown[] = [];
   broadcasts: Array<{ ops: Array<[string, Record<string, unknown>]>; wif: string }> = [];
+  historyCalls: Array<{ from: number; limit: number }> = [];
+  accountCalls: string[][] = [];
+  rcCalls = 0;
+  transactionCalls = 0;
   failBroadcastOnce = false;
   failAllBroadcasts = false;
   headBlock = 100;
   irreversibleBlock = 100;
   transactionBlock = 10;
+  productAvailable = true;
 
   async getAccount (name: string): Promise<Record<string, unknown> | null> {
+    this.accountCalls.push([name]);
     return this.accounts.get(name) ?? null;
   }
 
   async getAccounts (names: string[]): Promise<Record<string, unknown>[]> {
+    this.accountCalls.push(names);
     return names.map(name => this.accounts.get(name)).filter(Boolean) as Record<string, unknown>[];
   }
 
   async getContent (author: string, permlink: string): Promise<Record<string, unknown> | null> {
-    if (author === BLOG && permlink === 'membership') return productPost();
+    if (author === BLOG && permlink === 'membership') return this.productAvailable ? productPost() : null;
     if (author === BLOG && permlink === 'banksia-vault') {
       return { author: BLOG, permlink, json_metadata: JSON.stringify({ banksia_vault_container: true }) };
     }
@@ -60,8 +68,15 @@ class MockHive {
       post.parent_author === author && post.parent_permlink === permlink);
   }
 
-  async getAccountHistoryFiltered (): Promise<unknown[]> {
-    return this.history;
+  async getAccountHistoryFiltered (account: string, from: number, limit: number): Promise<unknown[]> {
+    void account;
+    this.historyCalls.push({ from, limit });
+    // Hive returns the newest matching window in ascending index order.
+    const rows = [...this.history]
+      .filter(row => Array.isArray(row))
+      .sort((left, right) => Number((left as unknown[])[0]) - Number((right as unknown[])[0]))
+      .filter(row => from < 0 || Number((row as unknown[])[0]) <= from);
+    return rows.slice(-Math.max(0, limit));
   }
 
   async getDynamicGlobalProperties (): Promise<Record<string, unknown>> {
@@ -72,6 +87,7 @@ class MockHive {
   }
 
   async getTransaction (): Promise<Record<string, unknown> | null> {
+    this.transactionCalls++;
     return { block_num: this.transactionBlock };
   }
 
@@ -80,7 +96,9 @@ class MockHive {
   }
 
   async findRcAccounts (): Promise<Record<string, unknown>[]> {
-    return [{ rc_manabar: { current_mana: 1000, max_mana: 1000 } }];
+    this.rcCalls++;
+    // Real rc_api shape: current mana in the manabar, max_rc at row level.
+    return [{ rc_manabar: { current_mana: 1000 }, max_rc: 1000 }];
   }
 
   async broadcastOperations (ops: Array<[string, Record<string, unknown>]>, wif: string): Promise<Record<string, unknown>> {
@@ -204,6 +222,159 @@ describe('mocked Hive integration', () => {
     expect(await openKeyring(bulletin.keyring, ringKey, { blog: BLOG, period })).toEqual(plaintext.keyring);
   });
 
+  it('queues grants inserted under an earlier bundle period', async () => {
+    const { relay, db, hive, reader } = await setup();
+    hive.history = [];
+    db.insertGrant({
+      txid: '9'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: '2026-10',
+      expires: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      payment: {}
+    });
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    expect(db.statusCounts(BLOG).pendingGrants).toBe(0);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('reissues grants from an unfinished bulletin signed for an earlier bundle period', async () => {
+    const { relay, db, hive, reader, plaintext } = await setup();
+    hive.history = [];
+    db.insertGrant({
+      txid: '8'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: '2026-10',
+      expires: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      payment: {}
+    });
+    const oldId = db.createBulletin({
+      blog: BLOG,
+      period: '2026-10',
+      seq: 1,
+      manifest: { v: 1, blog: BLOG, period: '2026-10', seq: 1, entries: [] },
+      manifestPermlink: 'vault-2026-10-1',
+      parts: [],
+      ops: [{
+        kind: 'manifest',
+        permlink: 'vault-2026-10-1',
+        body: { author: RELAY, permlink: 'vault-2026-10-1', json_metadata: '{}' }
+      }]
+    });
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    expect(db.getBulletin(oldId)?.state).toBe('failed');
+    expect(db.statusCounts(BLOG).pendingGrants).toBe(0);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+    expect(db.latestBulletin(BLOG, plaintext.period)?.state).toBe('published');
+  });
+
+  it('reissues grants from an unfinished bulletin sealed with an earlier ring', async () => {
+    const { relay, db, hive, reader, plaintext } = await setup();
+    hive.history = [];
+    db.insertGrant({
+      txid: '7'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: plaintext.period,
+      expires: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      payment: {}
+    });
+    const oldId = db.createBulletin({
+      blog: BLOG,
+      period: plaintext.period,
+      seq: 1,
+      manifest: { v: 1, blog: BLOG, period: plaintext.period, seq: 1, entries: [] },
+      manifestPermlink: `vault-${plaintext.period}-1`,
+      ringId: 'old-ring',
+      parts: [],
+      ops: [{
+        kind: 'manifest',
+        permlink: `vault-${plaintext.period}-1`,
+        body: { author: RELAY, permlink: `vault-${plaintext.period}-1`, json_metadata: '{}' }
+      }]
+    });
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    expect(db.getBulletin(oldId)?.state).toBe('failed');
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+    expect(db.latestBulletin(BLOG, plaintext.period)).toMatchObject({ state: 'published', seq: 2 });
+  });
+
+  it('reissues grants when the unfinished manifest used an earlier certificate', async () => {
+    const { relay, db, hive, reader, plaintext } = await setup();
+    hive.history = [];
+    db.insertGrant({
+      txid: '6'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: plaintext.period,
+      expires: new Date(Date.now() + 10 * 86_400_000).toISOString(),
+      payment: {}
+    });
+    const oldId = db.createBulletin({
+      blog: BLOG,
+      period: plaintext.period,
+      seq: 1,
+      manifest: {
+        v: 1,
+        blog: BLOG,
+        period: plaintext.period,
+        seq: 1,
+        entries: [],
+        delegation: { certHash: 'sha256:old', delegate_account: RELAY, delegate: 'STMold' }
+      },
+      manifestPermlink: `vault-${plaintext.period}-1`,
+      ringId: relay['ringId'],
+      parts: [],
+      ops: [{
+        kind: 'manifest',
+        permlink: `vault-${plaintext.period}-1`,
+        body: { author: RELAY, permlink: `vault-${plaintext.period}-1`, json_metadata: '{}' }
+      }]
+    });
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    expect(db.getBulletin(oldId)?.state).toBe('failed');
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+    expect(db.latestBulletin(BLOG, plaintext.period)).toMatchObject({ state: 'published', seq: 2 });
+  });
+
+  it('retires a pending grant whose access window already elapsed', async () => {
+    const { relay, db, hive, reader } = await setup();
+    hive.history = [];
+    db.insertGrant({
+      txid: '5'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: new Date().toISOString().slice(0, 7),
+      expires: new Date(Date.now() - 1_000).toISOString(),
+      payment: {}
+    });
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(false);
+    expect(db.pendingGrants(BLOG)).toHaveLength(0);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(0);
+    expect(db.statusCounts(BLOG).failedGrants).toBe(1);
+  });
+
   it('does not create a second grant for a replayed txid', async () => {
     const { relay, db, hive } = await setup();
     await relay.cycle();
@@ -254,6 +425,7 @@ describe('mocked Hive integration', () => {
 
   it('dry-run builds a sample bulletin but writes and broadcasts nothing', async () => {
     const { relay, db, hive } = await setup();
+    relay['config'].dryRun = true;
     const result = await relay.dryRunCycle();
     expect(result.payments).toHaveLength(1);
     expect(result.entries).toBe(1);
@@ -261,6 +433,8 @@ describe('mocked Hive integration', () => {
     expect(hive.broadcasts).toHaveLength(0);
     expect(db.statusCounts(BLOG).grantedGrants).toBe(0);
     expect(db.pendingGrants(BLOG)).toHaveLength(0);
+    expect(db.getCertificate(BLOG)).toBeNull();
+    expect(db.getMeta('lastBlock')).toBeNull();
   });
 
   it('waits for the configured confirmation depth before granting', async () => {
@@ -291,6 +465,20 @@ describe('mocked Hive integration', () => {
     config.hive.requireIrreversible = true;
     hive.transactionBlock = 99;
     hive.irreversibleBlock = 90;
+    const early = await relay.cycle();
+    expect(early.payment.inserted).toBe(0);
+
+    hive.irreversibleBlock = 100;
+    const confirmed = await relay.cycle();
+    expect(confirmed.payment.inserted).toBe(1);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('fails closed when irreversibility is required but LIB is unknown', async () => {
+    const { relay, db, hive, config } = await setup();
+    config.hive.requireIrreversible = true;
+    hive.irreversibleBlock = 0;
+    hive.transactionBlock = 10;
     const early = await relay.cycle();
     expect(early.payment.inserted).toBe(0);
 
@@ -465,5 +653,78 @@ describe('mocked Hive integration', () => {
     expect(manifest.parts).toHaveLength(3);
     expect(manifest.entries).toHaveLength(0);
     expect(db.statusCounts(BLOG).grantedGrants).toBe(5);
+  });
+
+  it('probes with one history row when idle instead of re-reading a full page', async () => {
+    const { relay, hive } = await setup();
+    await relay.cycle();
+    expect(hive.rcCalls).toBe(1);
+    expect(relay.status().relayRc).toEqual({ rc: 1000, maxRc: 1000 });
+    // Probe first, then a capped active page rather than the full 1,000-row limit.
+    expect(hive.historyCalls).toEqual([{ from: -1, limit: 1 }, { from: -1, limit: 100 }]);
+
+    hive.historyCalls.length = 0;
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(0);
+    expect(hive.historyCalls).toEqual([{ from: -1, limit: 1 }]);
+    // RC is advisory; it is refreshed at most once per five minutes, not every
+    // five-second cycle.
+    expect(hive.rcCalls).toBe(1);
+  });
+
+  it('does not require the product post for unrelated inbound transfers', async () => {
+    const { relay, hive, reader, db } = await setup();
+    hive.productAvailable = false;
+    const row = paymentRow({ readerKey: reader.publicKey, txid: 'f'.repeat(40) });
+    (row[1] as { op: [string, { memo: string }] }).op[1].memo = 'thanks for the post';
+    hive.history = [row];
+
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(0);
+    expect(db.statusCounts(BLOG).pendingGrants).toBe(0);
+  });
+
+  it('confirms from the history block without a transaction lookup', async () => {
+    const { relay, db, hive } = await setup();
+    (hive.history[0] as [number, Record<string, unknown>])[1].block = 99;
+    // If the relay falls back to getTransaction this value would defer forever.
+    hive.transactionBlock = 1;
+
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(1);
+    expect(hive.transactionCalls).toBe(0);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+  });
+
+  it('defers a shallow history block and grants when the head advances', async () => {
+    const { relay, hive } = await setup();
+    (hive.history[0] as [number, Record<string, unknown>])[1].block = 100;
+
+    const early = await relay.cycle();
+    expect(early.payment.inserted).toBe(0);
+    expect(hive.transactionCalls).toBe(0);
+
+    hive.headBlock = 101;
+    const later = await relay.cycle();
+    expect(later.payment.inserted).toBe(1);
+    expect(hive.transactionCalls).toBe(0);
+  });
+
+  it('batches the creator and relay account read and coalesces forced checks', async () => {
+    const { relay, hive } = await setup();
+    hive.accountCalls.length = 0;
+
+    await expect(relay.checkCertificate(true)).resolves.toBe(true);
+    expect(hive.accountCalls).toEqual([[BLOG, RELAY]]);
+
+    await expect(relay.checkCertificate(true)).resolves.toBe(true);
+    expect(hive.accountCalls).toHaveLength(1);
+  });
+
+  it('backs off exponentially with jitter and a ceiling', () => {
+    expect(pollDelayMs(0, 5_000, 60_000, () => 0.5)).toBe(5_000);
+    expect(pollDelayMs(1, 5_000, 60_000, () => 0.5)).toBe(10_000);
+    expect(pollDelayMs(4, 5_000, 60_000, () => 0.5)).toBe(60_000);
+    expect(pollDelayMs(0, 5_000, 60_000, () => 0)).toBe(4_500);
   });
 });

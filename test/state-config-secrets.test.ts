@@ -221,6 +221,26 @@ describe('config and secrets', () => {
     }, '/srv/relay').portal).toBe('');
   });
 
+  it('keeps a declared provider relay account when tenants use their own', () => {
+    const suite = normalizeSuiteConfig({
+      v: 2,
+      relayAccount: 'provider-relay',
+      relays: [{ id: 'alice', blog: 'alice', product: 'alice/membership', relayAccount: 'alice-relay' }]
+    }, '/srv/relay');
+    expect(suite.relayAccount).toBe('provider-relay');
+    expect(suite.relays[0]!.relayAccount).toBe('alice-relay');
+    expect(() => normalizeSuiteConfig({
+      v: 2,
+      relayAccount: 'alice',
+      relays: [{ id: 'alice', blog: 'alice', product: 'alice/membership', relayAccount: 'alice-relay' }]
+    }, '/srv/relay')).toThrow(/must not be a creator blog/);
+    expect(() => normalizeSuiteConfig({
+      v: 2,
+      relayAccount: 'Not A Relay',
+      relays: [{ id: 'alice', blog: 'alice', product: 'alice/membership', relayAccount: 'alice-relay' }]
+    }, '/srv/relay')).toThrow(/must be a valid Hive account/);
+  });
+
   it('accepts dotted account names as relay ids', () => {
     const suite = normalizeSuiteConfig({
       v: 2,

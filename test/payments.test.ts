@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   grantExpiry,
+  historyRecord,
   parseProductPost,
   verifyPayment,
   type PaymentPlan
@@ -53,11 +54,28 @@ describe('payment verification', () => {
     expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + 31 * 86_400_000).toISOString());
   });
 
+  it('normalises zone-less Hive timestamps to UTC', async () => {
+    const raw = new Date(Date.now() - 60_000).toISOString().slice(0, 19);
+    const result = await verifyPayment(paymentRow({ readerKey, timestamp: raw }), plan);
+    expect(result.ok).toBe(true);
+    expect(result.timestamp).toBe(`${raw}.000Z`);
+  });
+
   it('accepts a recurrent fill and derives recurrence + 24h grace', async () => {
     const result = await verifyPayment(paymentRow({ readerKey, type: 'fill_recurrent_transfer', remaining: 11 }), plan);
     expect(result.ok).toBe(true);
     expect(result.remainingExecutions).toBe(11);
     expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + (730 + 24) * 3_600_000).toISOString());
+  });
+
+  it('keeps the history block for confirmation without a transaction lookup', async () => {
+    const row = paymentRow({ readerKey });
+    (row[1] as Record<string, unknown>).block = 112084353;
+    const record = historyRecord(row);
+    expect(record?.block).toBe(112084353);
+    const result = await verifyPayment(row, plan);
+    expect(result.ok).toBe(true);
+    expect(result.block).toBe(112084353);
   });
 
   it('gives virtual recurring fills a unique id from block and op position', async () => {

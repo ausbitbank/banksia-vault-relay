@@ -19,6 +19,12 @@ import type { HiveContent } from './hive.js';
 
 const PERIOD_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const PERMLINK_RE = /^[a-z0-9][a-z0-9._-]{0,255}$/;
+/**
+ * Hive removes the cashout object after seven days, and `delete_comment` is
+ * rejected once it is gone. Leave such comments in place instead of failing
+ * the whole cleanup transaction on a permanent protocol error.
+ */
+const DELETABLE_AGE_MS = 7 * 24 * 60 * 60 * 1000 - 60_000;
 
 export type CleanupKind = 'bulletin' | 'part' | 'shard';
 
@@ -93,7 +99,11 @@ function voteCount (reply: HiveContent): number {
 
 function createdMs (reply: HiveContent): number {
   const row = reply as Record<string, unknown>;
-  const value = Date.parse(String(row.created || row.last_update || ''));
+  const text = String(row.created || row.last_update || '').trim();
+  if (!text) return 0;
+  // Hive returns zone-less UTC timestamps; Date.parse would otherwise apply
+  // the host timezone and distort the grace/age checks.
+  const value = Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(text) ? text : `${text}Z`);
   return Number.isFinite(value) ? value : 0;
 }
 
@@ -175,10 +185,11 @@ export function planRelayCleanup ({
     if (currentParts.has(permlink) || currentShards.has(permlink)) continue;
     if (Number(row.children) > 0) continue;
     if (voteCount(reply) > 0) continue;
-    if (cutoff > 0) {
-      const created = createdMs(reply);
-      if (!created || created > cutoff) continue;
-    }
+    const created = createdMs(reply);
+    // Unknown age is not safe to delete, and a paid-out comment cannot be
+    // deleted at all.
+    if (!created || Number(now) - created >= DELETABLE_AGE_MS) continue;
+    if (cutoff > 0 && created > cutoff) continue;
 
     const meta = parseMetadata(reply);
     if (!meta) continue;

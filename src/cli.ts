@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Command line entry point: init, doctor, run, status.
 
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
+import { fileURLToPath } from 'node:url';
 import {
   DEFAULT_NODES,
-  MAINNET_CHAIN_ID,
   loadSuiteConfigFile,
   loadSuiteSecrets,
   normalizeConfig,
@@ -19,7 +19,7 @@ import {
 } from './config.js';
 import { createRelayBundle, openRelayBundle } from './bundle.js';
 import { RelayDatabase } from './db.js';
-import { runDoctor } from './doctor.js';
+import { runDoctor, runSuiteDoctor } from './doctor.js';
 import { HiveClient } from './hive.js';
 import { Logger } from './logger.js';
 import { Relay } from './relay.js';
@@ -94,6 +94,11 @@ Bootstrap options (managed hosts: start with no tenants):
   --relay-account <account>   dedicated relay Hive account
   --portal-url <url>          public upload portal (required to run)
   --nodes <url,url>           comma-separated https Hive RPC nodes
+  --poll-ms <number>          polling interval (default 5000)
+  --confirmations <number>    block depth before granting (default 1)
+  --require-irreversible      also wait for the last irreversible block
+  --require-current-bundle    pause when the bundle period rolls over
+                              (default: keep using a creator-approved bundle)
   --admin-port <number>       admin port (default 8787)
   --admin-host <host>         admin bind host (default 127.0.0.1)
   --force                     overwrite an existing config
@@ -490,6 +495,16 @@ async function doctorCommand (args: ParsedArgs): Promise<number> {
   const multi = suite.relays.length > 1;
   let ok = true;
   try {
+    if (!suite.relays.length) {
+      const result = await runSuiteDoctor({ suite, secrets, hive: new HiveClient(suite.hive) });
+      for (const check of result.checks) {
+        const mark = check.ok ? (check.warning ? 'WARN' : ' OK ') : 'FAIL';
+        process.stdout.write(`${mark} ${check.name}: ${check.detail}\n`);
+      }
+      process.stdout.write(`\nDoctor ${result.ok ? 'passed' : 'failed'} ` +
+        `(${result.checks.filter(check => check.ok).length}/${result.checks.length} checks; 0 tenants).\n`);
+      return result.ok ? 0 : 1;
+    }
     for (const config of suite.relays) {
       const relaySecrets = secrets.relays.get(config.id)!;
       const logger = loggerFor(relaySecrets, config.dryRun);
@@ -538,6 +553,7 @@ async function statusCommand (args: ParsedArgs): Promise<number> {
             pendingGrants: statuses.reduce((sum, status) => sum + status.pendingGrants, 0),
             queuedGrants: statuses.reduce((sum, status) => sum + status.queuedGrants, 0),
             grantedGrants: statuses.reduce((sum, status) => sum + status.grantedGrants, 0),
+            failedGrants: statuses.reduce((sum, status) => sum + status.failedGrants, 0),
             pendingOutbox: statuses.reduce((sum, status) => sum + status.pendingOutbox, 0),
             errors: statuses.reduce((sum, status) => sum + status.errors, 0),
             warnings: statuses.reduce((sum, status) => sum + status.warnings.length, 0)
@@ -580,9 +596,6 @@ async function cleanupCommand (args: ParsedArgs): Promise<number> {
 
 async function runCommand (args: ParsedArgs): Promise<number> {
   const suite = loadSuiteConfigFile(configPath(args));
-  if (!suite.portal) {
-    throw new Error('Set "portal" to your public upload URL in relay.config.json before running (https://...).');
-  }
   if (boolFlag(args, 'dry-run')) {
     for (const config of suite.relays) config.dryRun = true;
   }
@@ -591,84 +604,207 @@ async function runCommand (args: ParsedArgs): Promise<number> {
     relaySecrets.postingWif,
     relaySecrets.bundlePassphrase
   ]);
-  allSecrets.push(secrets.adminToken);
+  allSecrets.push(secrets.adminToken, secrets.postingWif);
   const logger = new Logger({ level: suite.dryRun || suite.relays.some(relay => relay.dryRun) ? 'debug' : 'info', secrets: allSecrets });
   const db = openDatabase(suite);
+  // Suites commonly point every tenant at the same nodes. Share one client so
+  // head reads coalesce instead of one dynamic-global-properties call per
+  // tenant per cycle.
+  const clients = new Map<string, HiveClient>();
+  const hiveFor = (hiveConfig: RelayConfig['hive']): HiveClient => {
+    const key = `${hiveConfig.nodes.join(',')}|${hiveConfig.timeoutMs}|${hiveConfig.chainId}`;
+    let client = clients.get(key);
+    if (!client) {
+      client = new HiveClient(hiveConfig);
+      clients.set(key, client);
+    }
+    return client;
+  };
   const relays = suite.relays.map(config => new Relay({
     config,
     secrets: secrets.relays.get(config.id)!,
-    hive: new HiveClient(config.hive),
+    hive: hiveFor(config.hive),
     db,
     logger
   }));
+  // A dry run is a single diagnostic sample per relay, not a long-lived loop.
+  // It never starts the admin server or the status publisher.
+  if (boolFlag(args, 'dry-run') || suite.dryRun || suite.relays.some(config => config.dryRun)) {
+    try {
+      if (!relays.length) process.stdout.write('No relays configured; nothing to dry-run.\n');
+      for (let index = 0; index < relays.length; index++) {
+        const relay = relays[index]!;
+        const config = suite.relays[index]!;
+        const result = await relay.dryRunCycle();
+        process.stdout.write(
+          `${config.id}: ${result.payments.length} payment(s), ${result.entries} entries, ` +
+          `${result.operations} operation(s) would be broadcast; permlink ${result.permlink}. Nothing written.\n`
+        );
+      }
+      return 0;
+    } finally {
+      for (const relay of relays) relay.shutdown();
+      try { db.close(); } catch { /* ignore */ }
+    }
+  }
+  if (!suite.relayAccount) {
+    throw new Error('Set "relayAccount" to the provider relay Hive account in relay.config.json before running.');
+  }
+  if (!suite.portal) {
+    throw new Error('Set "portal" to your public upload URL in relay.config.json before running (https://...).');
+  }
+  if (suite.statusCheckMs > 0 && !secrets.postingWif &&
+    !suite.relays.some(config => config.relayAccount === suite.relayAccount)) {
+    logger.warn('No posting WIF for the suite relay account; its status metadata will not be published.', {
+      account: suite.relayAccount
+    });
+  }
   let server: Awaited<ReturnType<typeof startAdminServer>> | null = null;
   let statusTimer: ReturnType<typeof setInterval> | null = null;
+  let publishing = false;
+  let publishingPromise: Promise<void> | null = null;
   const statusSoon: Array<ReturnType<typeof setTimeout>> = [];
   const startedAt = Date.now();
 
   const publish = async (): Promise<void> => {
-    const config = suite.relays[0];
-    const relaySecrets = config ? secrets.relays.get(config.id) : null;
-    const relayAccount = config?.relayAccount || suite.relayAccount;
-    const postingWif = relaySecrets?.postingWif || secrets.postingWif;
-    if (!relayAccount || !postingWif || !suite.statusCheckMs) return;
-    const hive = config
-      ? new HiveClient(config.hive)
-      : new HiveClient({ nodes: DEFAULT_NODES, timeoutMs: 10_000, chainId: MAINNET_CHAIN_ID });
-    const capacity = await readRelayCapacity(hive, relayAccount, {
-      shards: 1
-    });
-    const payload = buildStatusPayload({
-      relayAccount,
-      portal: suite.portal,
-      tenants: relays.length,
-      capacity,
-      ok: relays.every(relay => relay.status().ok),
-      relays: relays.map(relay => {
-        const status = relay.status();
-        return {
-          blog: status.blog,
-          ok: status.ok,
-          certificate: status.certificate.valid,
-          period: status.period,
-          pending: status.pendingGrants,
-          last_block: status.lastBlock
-        };
-      }),
-      startedAt
-    });
-    const result = await publishStatusIfChanged({
-      hive,
-      account: relayAccount,
-      wif: postingWif,
-      status: payload
-    });
-    if (result.published) {
-      logger.info('Published relay status metadata.', {
-        account: relayAccount,
-        tenants: payload.tenants,
-        capacity: payload.capacity.max_tenants,
-        reason: result.reason
+    if (!suite.statusCheckMs) return;
+    interface Group { account: string; wif: string; hive: HiveClient; relays: Relay[] }
+    const groups = new Map<string, Group>();
+    // The suite-level account is the managed provider's public face even after
+    // tenants with their own relay accounts are added.
+    if (suite.relayAccount && secrets.postingWif) {
+      groups.set(suite.relayAccount, {
+        account: suite.relayAccount,
+        wif: secrets.postingWif,
+        hive: hiveFor(suite.hive),
+        relays: []
       });
-    } else {
-      logger.debug('Relay status unchanged.');
+    }
+    for (let index = 0; index < suite.relays.length; index++) {
+      const config = suite.relays[index]!;
+      const relaySecrets = secrets.relays.get(config.id);
+      if (!relaySecrets?.postingWif) continue;
+      const existing = groups.get(config.relayAccount);
+      if (existing) {
+        existing.relays.push(relays[index]!);
+        // A tenant secret is authoritative for the account it actually uses.
+        existing.wif = relaySecrets.postingWif;
+        existing.hive = hiveFor(config.hive);
+        continue;
+      }
+      groups.set(config.relayAccount, {
+        account: config.relayAccount,
+        wif: relaySecrets.postingWif,
+        hive: hiveFor(config.hive),
+        relays: [relays[index]!]
+      });
+    }
+
+    for (const group of groups.values()) {
+      try {
+        const capacity = await readRelayCapacity(group.hive, group.account, { shards: 1 });
+        // Snapshot each relay once: status() reads SQLite and this runs on a timer.
+        const statuses = group.relays.map(relay => relay.status());
+        const payload = buildStatusPayload({
+          relayAccount: group.account,
+          portal: suite.portal,
+          tenants: statuses.length,
+          capacity,
+          ok: statuses.every(status => status.ok),
+          relays: statuses.map(status => ({
+            blog: status.blog,
+            ok: status.ok,
+            certificate: status.certificate.valid,
+            period: status.period,
+            pending: status.pendingGrants,
+            last_block: status.lastBlock
+          })),
+          startedAt
+        });
+        const result = await publishStatusIfChanged({
+          hive: group.hive,
+          account: group.account,
+          wif: group.wif,
+          status: payload
+        });
+        if (result.published) {
+          logger.info('Published relay status metadata.', {
+            account: group.account,
+            tenants: payload.tenants,
+            capacity: payload.capacity.max_tenants,
+            reason: result.reason
+          });
+        } else {
+          logger.debug('Relay status unchanged.', { account: group.account });
+        }
+      } catch (error) {
+        // One relay account must not stop the others from publishing.
+        logger.warn('Relay status publish failed.', {
+          account: group.account,
+          error: (error as Error)?.message || 'unknown'
+        });
+      }
     }
   };
 
-  const shutdown = (signal: string): void => {
+  let running: Promise<void> | null = null;
+  let stopping = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
     if (statusTimer) clearInterval(statusTimer);
     for (const timer of statusSoon.splice(0)) clearTimeout(timer);
     logger.info('Shutting down.', { signal, relays: relays.length });
+    // Let an in-flight broadcast/cycle finish so the outbox and grants table
+    // agree, then flush and close. Reconciliation still covers a hard kill.
+    for (const relay of relays) relay.stop();
+    if (running) {
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        running.catch(() => {}),
+        new Promise<void>(resolve => {
+          timeout = setTimeout(resolve, 25_000);
+          timeout.unref?.();
+        })
+      ]);
+      if (timeout) clearTimeout(timeout);
+    }
+    // Do not pull the database out from under a status publish that is already
+    // on the wire.
+    const pendingPublish = publishingPromise;
+    if (pendingPublish) {
+      let timeout: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        pendingPublish.catch(() => {}),
+        new Promise<void>(resolve => {
+          timeout = setTimeout(resolve, 5_000);
+          timeout.unref?.();
+        })
+      ]);
+      if (timeout) clearTimeout(timeout);
+    }
     for (const relay of relays) relay.shutdown();
-    if (server) server.close();
+    if (server) {
+      await new Promise<void>(resolve => {
+        server!.close(() => resolve());
+        server!.closeIdleConnections?.();
+      });
+    }
     try { db.close(); } catch { /* ignore */ }
     process.exitCode = 0;
   };
-  process.once('SIGINT', () => { shutdown('SIGINT'); setTimeout(() => process.exit(0), 50); });
-  process.once('SIGTERM', () => { shutdown('SIGTERM'); setTimeout(() => process.exit(0), 50); });
+  process.once('SIGINT', () => { void shutdown('SIGINT'); });
+  process.once('SIGTERM', () => { void shutdown('SIGTERM'); });
 
   try {
     await Promise.all(relays.map(relay => relay.unlockBundle()));
+    if (stopping) {
+      // A signal arrived during startup; do not leave a freshly unlocked bundle
+      // or half-initialised process behind.
+      for (const relay of relays) relay.shutdown();
+      try { db.close(); } catch { /* ignore */ }
+      return 0;
+    }
     if (suite.admin.enabled) {
       server = await startAdminServer({
         config: suite.relays[0] ?? ({ admin: suite.admin } as unknown as RelayConfig),
@@ -677,12 +813,28 @@ async function runCommand (args: ParsedArgs): Promise<number> {
         logger
       });
       logger.info('Admin server listening.', { host: suite.admin.host, port: suite.admin.port, relays: relays.length });
+      if (stopping) {
+        await new Promise<void>(resolve => {
+          server!.close(() => resolve());
+          server!.closeIdleConnections?.();
+        });
+        return 0;
+      }
     }
     if (suite.statusCheckMs > 0) {
       const tick = (): void => {
-        void publish().catch(error => logger.warn('Relay status publish failed.', {
-          error: (error as Error)?.message || 'unknown'
-        }));
+        // A slow node or broadcast must not stack overlapping publishes, and a
+        // stopping process should not start a new one.
+        if (stopping || publishing) return;
+        publishing = true;
+        publishingPromise = publish()
+          .catch(error => logger.warn('Relay status publish failed.', {
+            error: (error as Error)?.message || 'unknown'
+          }))
+          .finally(() => {
+            publishing = false;
+            publishingPromise = null;
+          });
       };
       tick();
       // A fresh process publishes before the first certificate check has
@@ -691,10 +843,16 @@ async function runCommand (args: ParsedArgs): Promise<number> {
       statusSoon.push(setTimeout(tick, 30_000), setTimeout(tick, 120_000));
       statusTimer = setInterval(tick, suite.statusCheckMs);
     }
-    await Promise.all(relays.map(relay => relay.run()));
+    if (stopping) return 0;
+    // With zero tenants this resolves immediately; the admin server and status
+    // timer keep the managed host alive until a tenant is added.
+    running = Promise.all(relays.map(relay => relay.run())).then(() => {});
+    await running;
     return 0;
   } catch (error) {
     logger.error('Relay stopped with an error.', { error: (error as Error)?.message || 'unknown' });
+    if (server) server.close();
+    try { db.close(); } catch { /* ignore */ }
     return 1;
   }
 }
@@ -752,8 +910,19 @@ export async function main (argv = process.argv.slice(2)): Promise<number> {
   }
 }
 
-const invokedDirectly = process.argv[1] && /cli\.(?:ts|js)$/.test(process.argv[1]);
-if (invokedDirectly) {
+function isInvokedDirectly (): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    // npm bin shims and symlinks usually keep the symlink path in argv[1];
+    // compare resolved paths so the installed CLI still runs.
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return /cli\.(?:ts|js)$/.test(entry);
+  }
+}
+
+if (isInvokedDirectly()) {
   main().then(code => { process.exitCode = code; }).catch(error => {
     process.stderr.write(`Error: ${(error as Error)?.message || 'unknown error'}\n`);
     process.exitCode = 1;
