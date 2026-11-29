@@ -36,7 +36,7 @@ function reply ({
   deleted?: boolean;
 }): HiveContent {
   const body = kind === 'bulletin'
-    ? { v: 1, blog: BLOG, period, seq }
+    ? { v: 1, blog: BLOG, period, seq, signer: author }
     : kind === 'part'
       ? { v: 1, blog: BLOG, period, seq, part, parts, entries: [] }
       : { v: 2, blog: BLOG, period, shard, rev, entries: [] };

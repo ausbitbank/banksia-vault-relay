@@ -40,7 +40,12 @@ export interface ReplyBulletin {
 }
 
 /** Newest signed bulletin in a container reply list for one period. */
-export function newestReplyBulletin (replies: HiveContent[], period: string): ReplyBulletin | null {
+export function newestReplyBulletin (
+  replies: HiveContent[],
+  period: string,
+  allowedSigners: string[] = []
+): ReplyBulletin | null {
+  const allowed = new Set(allowedSigners.map(value => normalizeAccount(value)).filter(Boolean));
   let best: ReplyBulletin | null = null;
   for (const reply of Array.isArray(replies) ? replies : []) {
     const meta = parseMetadata(reply);
@@ -49,6 +54,12 @@ export function newestReplyBulletin (replies: HiveContent[], period: string): Re
       : null;
     if (!isPlainObject(bulletin)) continue;
     if (String(bulletin.period || '') !== period) continue;
+    // The comment author and the signed signer must agree, and only the blog
+    // or the relay account may be considered. A third-party comment cannot
+    // fake a high sequence to make the relay delete its own grants.
+    const signer = normalizeAccount(bulletin.signer);
+    if (!signer || normalizeAccount(reply.author) !== signer) continue;
+    if (allowed.size && !allowed.has(signer)) continue;
     const seq = Number(bulletin.seq);
     if (!Number.isInteger(seq) || seq < 1) continue;
     if (!best || seq > best.seq) {

@@ -828,7 +828,7 @@ export class Relay {
       return 0;
     }
     const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
-    const newest = newestReplyBulletin(replies, period);
+    const newest = newestReplyBulletin(replies, period, [this.config.blog, this.config.relayAccount]);
     const dbSeq = isPlainObject(manifest) ? Number(manifest.seq) : 0;
     // If the creator (or another run) has published a newer manifest, delete
     // the relay's own comments as superseded even if the relay's DB row is the
