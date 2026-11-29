@@ -77,6 +77,7 @@ function usage (): string {
   return `banksia-vault-relay v${VERSION}
 
 Usage:
+  banksia-vault-relay bootstrap [options]
   banksia-vault-relay init [options]
   banksia-vault-relay add [options]
   banksia-vault-relay list [--config <path>]
@@ -84,6 +85,13 @@ Usage:
   banksia-vault-relay run [--config <path>] [--dry-run]
   banksia-vault-relay status [--config <path>]
   banksia-vault-relay backup [--config <path>] [--to <path>]
+
+Bootstrap options (managed hosts: start with no tenants):
+  --relay-account <account>   dedicated relay Hive account
+  --nodes <url,url>           comma-separated https Hive RPC nodes
+  --admin-port <number>       admin port (default 8787)
+  --admin-host <host>         admin bind host (default 127.0.0.1)
+  --force                     overwrite an existing config
 
 Init options:
   --blog <account>            creator blog account
@@ -96,6 +104,8 @@ Init options:
   --confirmations <number>    irreversibility confirmations (default 20)
   --admin-port <number>       admin port (default 8787)
   --admin-host <host>         admin bind host (default 127.0.0.1)
+  --allow-stale-bundle        keep using a bundle after its period changes
+                              (recommended for managed hosts; rotation stays manual)
   --force                     overwrite an existing config
 
 Add options (adds a blog/relay pair to an existing setup):
@@ -244,6 +254,74 @@ async function addCommand (args: ParsedArgs): Promise<number> {
   }
 }
 
+async function bootstrapCommand (args: ParsedArgs): Promise<number> {
+  const target = configPath(args);
+  if (existsSync(target) && !boolFlag(args, 'force')) {
+    throw new Error(`${target} already exists; pass --force to replace it.`);
+  }
+  const rl = createInterface({ input: stdin, output: stdout });
+  try {
+    const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
+    if (!relayAccount) throw new Error('A relay Hive account is required.');
+    const postingWif = await askSecret(rl, 'Relay posting WIF', String(process.env.RELAY_POSTING_WIF || ''));
+    if (!postingWif) throw new Error('A relay posting WIF is required.');
+    const adminToken = String(process.env.RELAY_ADMIN_TOKEN || flag(args, 'admin-token') || token());
+    if (!validateAdminToken(adminToken)) throw new Error('The admin token must be 24-256 URL-safe characters.');
+    const relayPublicKey = publicKeyForWif(postingWif);
+
+    const nodes = (flag(args, 'nodes') || DEFAULT_NODES.join(','))
+      .split(',').map(item => item.trim()).filter(Boolean);
+    const rawConfig = {
+      v: 2,
+      dataDir: 'data',
+      secretFile: 'data/secrets.env',
+      hive: {
+        nodes,
+        timeoutMs: 10_000,
+        pollIntervalMs: Number(flag(args, 'poll-ms') || 30_000),
+        confirmations: Number(flag(args, 'confirmations') || 20),
+        historyPages: 10,
+        historyLimit: 1000,
+        allowInsecureLocalhost: false
+      },
+      bulletin: {
+        maxEntries: 300,
+        maxBytes: 60_000,
+        certificateCheckMs: 60_000,
+        allowStaleBundle: !boolFlag(args, 'require-current-bundle'),
+        v2: true,
+        shardThreshold: 300
+      },
+      admin: {
+        host: flag(args, 'admin-host') || '127.0.0.1',
+        port: Number(flag(args, 'admin-port') || 8787),
+        enabled: true
+      },
+      dryRun: false,
+      relays: []
+    };
+    const config = normalizeSuiteConfig(rawConfig, dirname(target));
+    const baseDir = dirname(target);
+    const dataDir = join(baseDir, 'data');
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    writeFileSync(target, JSON.stringify(rawConfig, null, 2) + '\n', { encoding: 'utf8', mode: 0o644 });
+    writePrivateFile(resolve(baseDir, config.secretFile), [
+      '# Banksia Vault relay secrets. Mode 0600. Never commit this file.',
+      `RELAY_POSTING_WIF=${postingWif}`,
+      `RELAY_ADMIN_TOKEN=${adminToken}`,
+      ''
+    ].join('\n'));
+
+    stdout.write(`\nRelay config written to ${target}\n`);
+    stdout.write(`Relay account @${relayAccount}, posting key ${relayPublicKey}.\n`);
+    stdout.write('Tenants: 0. The upload worker adds each creator after their bundle arrives.\n');
+    stdout.write('Next: start the relay, then open the provider portal and onboard creators.\n');
+    return 0;
+  } finally {
+    rl.close();
+  }
+}
+
 async function initCommand (args: ParsedArgs): Promise<number> {
   const target = configPath(args);
   if (existsSync(target) && !boolFlag(args, 'force')) {
@@ -301,7 +379,12 @@ async function initCommand (args: ParsedArgs): Promise<number> {
         historyLimit: 1000,
         allowInsecureLocalhost: false
       },
-      bulletin: { maxEntries: 300, maxBytes: 60_000, certificateCheckMs: 60_000 },
+      bulletin: {
+        maxEntries: 300,
+        maxBytes: 60_000,
+        certificateCheckMs: 60_000,
+        allowStaleBundle: boolFlag(args, 'allow-stale-bundle')
+      },
       admin: {
         host: flag(args, 'admin-host') || '127.0.0.1',
         port: Number(flag(args, 'admin-port') || 8787),
@@ -469,7 +552,7 @@ async function runCommand (args: ParsedArgs): Promise<number> {
     await Promise.all(relays.map(relay => relay.unlockBundle()));
     if (suite.admin.enabled) {
       server = await startAdminServer({
-        config: suite.relays[0]!,
+        config: suite.relays[0] ?? ({ admin: suite.admin } as unknown as RelayConfig),
         relays,
         token: secrets.adminToken,
         logger
@@ -518,6 +601,7 @@ export async function main (argv = process.argv.slice(2)): Promise<number> {
   }
   try {
     switch (args.command) {
+      case 'bootstrap': return await bootstrapCommand(args);
       case 'init': return await initCommand(args);
       case 'add': return await addCommand(args);
       case 'list': return await listCommand(args);

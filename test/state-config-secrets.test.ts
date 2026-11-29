@@ -194,6 +194,21 @@ describe('config and secrets', () => {
     }, '/srv/relay')).toThrow(/Duplicate blog/);
   });
 
+  it('accepts an empty suite so a managed host can start before the first tenant', () => {
+    const suite = normalizeSuiteConfig({
+      v: 2,
+      dataDir: 'data',
+      secretFile: 'data/secrets.env',
+      hive: { nodes: ['https://api.hive.blog'] },
+      admin: { host: '127.0.0.1', port: 8789, enabled: true },
+      relays: []
+    }, '/srv/relay');
+    expect(suite.relays).toEqual([]);
+    expect(suite.admin.port).toBe(8789);
+    expect(suite.dataDir).toBe('/srv/relay/data');
+    expect(() => normalizeSuiteConfig({ v: 2, relays: null }, '/srv/relay')).toThrow(/relays must be an array/);
+  });
+
   it('loads per-relay secrets for a multi-relay suite', () => {
     const dir = tempDir();
     const suiteFile = join(dir, 'relay.config.json');

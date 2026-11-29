@@ -256,6 +256,12 @@ export class Relay {
   }
 
   private bundleIsCurrent (): boolean {
+    if (!this.bundle) return false;
+    if (this.config.bulletin.allowStaleBundle) return true;
+    return this.bundle.period === currentPeriod(this.clock.now());
+  }
+
+  private bundlePeriodIsCurrent (): boolean {
     return Boolean(this.bundle && this.bundle.period === currentPeriod(this.clock.now()));
   }
 
@@ -1024,10 +1030,13 @@ export class Relay {
       checkedAt: cached.checkedAt
     } : this.certificateState;
     const bundleCurrent = this.bundleIsCurrent();
+    const bundlePeriodCurrent = this.bundlePeriodIsCurrent();
     const certificateValid = (this.certificateReason === 'ok') ||
       (!this.certificateCheckedAt && Boolean(cached?.valid));
     const warnings: string[] = [];
-    if (!bundleCurrent) warnings.push('bundle-period-stale');
+    if (!bundlePeriodCurrent) {
+      warnings.push(this.config.bulletin.allowStaleBundle ? 'bundle-period-old' : 'bundle-period-stale');
+    }
     if (!certificateValid) warnings.push(`certificate-invalid:${this.certificateReason || cached?.reason || 'unknown'}`);
     if (certificateValid && this.certificate?.notAfter) {
       const remaining = Date.parse(this.certificate.notAfter) - this.clock.now();

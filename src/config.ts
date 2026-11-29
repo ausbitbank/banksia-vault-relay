@@ -32,7 +32,7 @@ export interface RelayConfig {
   dataDir: string;
   secretFile: string;
   hive: HiveNodesConfig;
-  bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number; v2: boolean; shardThreshold: number };
+  bulletin: { maxEntries: number; maxBytes: number; certificateCheckMs: number; v2: boolean; shardThreshold: number; allowStaleBundle: boolean };
   admin: { host: string; port: number; enabled: boolean };
   dryRun: boolean;
 }
@@ -163,7 +163,10 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
       maxBytes: positiveInt(bulletinRaw.maxBytes, 60_000, 1_000, 100_000),
       certificateCheckMs: positiveInt(bulletinRaw.certificateCheckMs, 60_000, 10_000, 3_600_000),
       v2: boolean(bulletinRaw.v2, true),
-      shardThreshold: positiveInt(bulletinRaw.shardThreshold, 300, 1, 100_000)
+      shardThreshold: positiveInt(bulletinRaw.shardThreshold, 300, 1, 100_000),
+      // A managed service can keep a creator-approved bundle until the creator
+      // rotates it. The relay still warns in status, but does not pause.
+      allowStaleBundle: boolean(bulletinRaw.allowStaleBundle, false)
     },
     admin: {
       host,
@@ -191,8 +194,8 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     };
   }
   if (raw.v !== 2) throw new Error('Unsupported relay config version.');
-  if (!Array.isArray(raw.relays) || raw.relays.length === 0) {
-    throw new Error('relays must contain at least one relay entry.');
+  if (!Array.isArray(raw.relays)) {
+    throw new Error('relays must be an array.');
   }
   const relays: RelayConfig[] = [];
   const ids = new Set<string>();
@@ -220,6 +223,36 @@ export function normalizeSuiteConfig (raw: unknown, baseDir = process.cwd()): Re
     blogs.add(relay.blog);
     ids.add(relay.id);
     relays.push(relay);
+  }
+  if (relays.length === 0) {
+    // A managed host starts with no tenants and lets the upload worker add
+    // them. Normalize the suite-level settings through a throwaway relay so
+    // hive/admin defaults stay identical to a populated config.
+    const defaults = normalizeConfig({
+      ...raw,
+      v: 1,
+      blog: 'relay-bootstrap',
+      product: 'relay-bootstrap/relay',
+      relayAccount: 'relay-node',
+      container: 'banksia-vault',
+      bundleFile: 'data/relay-bundle.json',
+      secretFile: raw.secretFile,
+      dataDir: raw.dataDir,
+      admin: raw.admin,
+      dryRun: raw.dryRun,
+      hive: raw.hive,
+      bulletin: raw.bulletin
+    }, baseDir);
+    return {
+      v: 2,
+      dataDir: defaults.dataDir,
+      secretFile: resolve(baseDir, stringValue(raw.secretFile, './data/secrets.env')),
+      hive: defaults.hive,
+      bulletin: defaults.bulletin,
+      admin: defaults.admin,
+      dryRun: defaults.dryRun,
+      relays
+    };
   }
   const first = relays[0]!;
   return {

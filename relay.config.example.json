@@ -25,7 +25,8 @@
     "maxBytes": 60000,
     "certificateCheckMs": 60000,
     "v2": true,
-    "shardThreshold": 300
+    "shardThreshold": 300,
+    "allowStaleBundle": false
   },
   "admin": {
     "host": "127.0.0.1",

@@ -133,8 +133,14 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
     bundleOk = true;
     const current = new Date().toISOString().slice(0, 7);
     add('relay-bundle', true, `decrypts for @${opened.bundle.blog}/${opened.bundle.relay_account}, period ${opened.plaintext.period}`);
-    add('bundle-period', opened.plaintext.period === current,
-      opened.plaintext.period === current ? 'bundle period is current' : `bundle period ${opened.plaintext.period} is not ${current}; export a fresh bundle before running`);
+    const bundleCurrent = opened.plaintext.period === current;
+    const staleAllowed = options.config.bulletin.allowStaleBundle;
+    add('bundle-period', bundleCurrent || staleAllowed,
+      bundleCurrent
+        ? 'bundle period is current'
+        : (staleAllowed
+            ? `bundle period ${opened.plaintext.period} is older than ${current}; allowStaleBundle is on`
+            : `bundle period ${opened.plaintext.period} is not ${current}; export a fresh bundle before running`));
   } catch (error) {
     add('relay-bundle', false, safeDetail(error));
   }

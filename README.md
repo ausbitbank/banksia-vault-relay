@@ -49,9 +49,28 @@ node dist/cli.js doctor
 `data/secrets.env` containing the relay posting WIF, bundle passphrase and admin
 token. Never commit them.
 
+### Managed hosting (start empty, add tenants from the app)
+
+A managed provider does not need a bundle before starting. `bootstrap` writes an
+empty v2 suite and the relay serves `/health` with `relays: []` until a tenant
+arrives:
+
+```bash
+node dist/cli.js bootstrap --relay-account <relay-account> --admin-host 0.0.0.0 --admin-port 8787
+node dist/cli.js doctor   # passes with zero tenants
+node dist/cli.js run
+```
+
+`bootstrap` enables `bulletin.allowStaleBundle` by default: a creator-approved
+bundle keeps working across UTC month boundaries and `/health` warns with
+`bundle-period-old` instead of pausing. Pass `--require-current-bundle` to keep
+the strict per-month behaviour. The upload worker (see the Banksia repo
+`deploy/relay-portal/`) adds each tenant with `add`-equivalent files and restarts
+the relay.
+
 The bundle is period-specific. At the start of a new month, export a fresh bundle
-from the dashboard; `run` pauses and `/health` turns unhealthy while the bundle
-period is stale.
+from the dashboard; without `allowStaleBundle`, `run` pauses and `/health` turns
+unhealthy while the bundle period is stale.
 
 Admin (loopback by default):
 
@@ -87,6 +106,7 @@ chmod 644 relay.config.json
 
 | Command | Purpose |
 | --- | --- |
+| `bootstrap` | empty managed-host setup, no bundle, writes 0600 secrets |
 | `init` | interactive/flag setup, imports the encrypted bundle, writes 0600 secrets |
 | `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, product, container, no-broadcast sample bulletin |
 | `run` | run all configured blogs plus one admin server; `--dry-run` writes/broadcasts nothing |
