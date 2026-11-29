@@ -31,4 +31,27 @@ mainstream/paid production use.
 - 7–30 day soak (`docs/SOAK.md`).
 - Operator backup/rotation/revocation drills.
 
-The image digest is recorded by the `release` workflow and the GitHub release.
+## Image
+
+```text
+ghcr.io/ausbitbank/banksia-vault-relay:v0.2.0-rc.2
+ghcr.io/ausbitbank/banksia-vault-relay@sha256:5148c2208478d9d46903e8b59880e8fecf2113d4409fd84d4e7558c67881e657
+```
+
+The multi-arch image is signed keylessly with Cosign and carries an SPDX SBOM
+attestation. The GitHub release workflow hung in its inline `cosign verify` step;
+the same verification was run manually against the published digest and passed
+(identity `.../release.yml@refs/tags/v0.2.0-rc.2`, issuer
+`https://token.actions.githubusercontent.com`). Build provenance is attached by
+`docker/build-push-action` (`provenance: mode=max`). The workflow now has a
+two-minute verification timeout for future tags.
+
+Verify:
+
+```bash
+cosign verify \
+  --certificate-identity "https://github.com/ausbitbank/banksia-vault-relay/.github/workflows/release.yml@refs/tags/v0.2.0-rc.2" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  ghcr.io/ausbitbank/banksia-vault-relay@sha256:5148c2208478d9d46903e8b59880e8fecf2113d4409fd84d4e7558c67881e657
+```
+
