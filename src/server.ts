@@ -4,11 +4,19 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { RelayConfig } from './config.js';
 import type { Logger } from './logger.js';
 import type { Relay, RelayStatus } from './relay.js';
 
-const VERSION = '0.2.0-rc.3';
+const VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
+    return String(pkg.version || '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+})();
 const TOKEN_RE = /^[A-Za-z0-9_-]{24,256}$/;
 
 export interface AdminServerOptions {
