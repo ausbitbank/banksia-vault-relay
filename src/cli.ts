@@ -569,6 +569,7 @@ async function runCommand (args: ParsedArgs): Promise<number> {
   }));
   let server: Awaited<ReturnType<typeof startAdminServer>> | null = null;
   let statusTimer: ReturnType<typeof setInterval> | null = null;
+  const statusSoon: Array<ReturnType<typeof setTimeout>> = [];
   const startedAt = Date.now();
 
   const publish = async (): Promise<void> => {
@@ -622,6 +623,7 @@ async function runCommand (args: ParsedArgs): Promise<number> {
 
   const shutdown = (signal: string): void => {
     if (statusTimer) clearInterval(statusTimer);
+    for (const timer of statusSoon.splice(0)) clearTimeout(timer);
     logger.info('Shutting down.', { signal, relays: relays.length });
     for (const relay of relays) relay.shutdown();
     if (server) server.close();
@@ -649,6 +651,10 @@ async function runCommand (args: ParsedArgs): Promise<number> {
         }));
       };
       tick();
+      // A fresh process publishes before the first certificate check has
+      // completed. Re-check shortly after so the public status does not stay
+      // stale until the next full interval.
+      statusSoon.push(setTimeout(tick, 30_000), setTimeout(tick, 120_000));
       statusTimer = setInterval(tick, suite.statusCheckMs);
     }
     await Promise.all(relays.map(relay => relay.run()));
