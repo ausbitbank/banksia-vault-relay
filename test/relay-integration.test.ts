@@ -374,6 +374,50 @@ describe('mocked Hive integration', () => {
     expect(relay.status().lastBulletin).toMatchObject({ version: 2, shards: 1, parts: 0 });
   });
 
+  it('reuses the relay manifest permlink for a later issuance', async () => {
+    const { relay, db, hive, reader } = await setup();
+    const first = await relay.cycle();
+    expect(first.issue.issued).toBe(true);
+
+    const firstManifestBroadcast = hive.broadcasts.find(broadcast => {
+      try {
+        return Boolean(JSON.parse(String(broadcast.ops[0]?.[1]?.json_metadata)).banksia_vault_bulletin);
+      } catch {
+        return false;
+      }
+    })!;
+    const firstPermlink = String(firstManifestBroadcast.ops[0]![1].permlink);
+    const firstBulletin = JSON.parse(String(firstManifestBroadcast.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(firstBulletin.seq).toBe(1);
+
+    const later = new Date(Date.now() + 60_000).toISOString();
+    db.insertGrant({
+      txid: 'e'.repeat(40),
+      blog: BLOG,
+      account: 'bob',
+      readerKey: reader.publicKey,
+      sub: 'subscription-id-123456',
+      period: firstBulletin.period,
+      expires: new Date(Date.parse(later) + 30 * 86_400_000).toISOString(),
+      payment: {}
+    });
+
+    const second = await relay.cycle();
+    expect(second.issue.issued).toBe(true);
+    expect(second.issue.permlink).toBe(firstPermlink);
+
+    const secondManifestBroadcast = [...hive.broadcasts].reverse().find(broadcast => {
+      try {
+        return Boolean(JSON.parse(String(broadcast.ops[0]?.[1]?.json_metadata)).banksia_vault_bulletin);
+      } catch {
+        return false;
+      }
+    })!;
+    expect(String(secondManifestBroadcast.ops[0]![1].permlink)).toBe(firstPermlink);
+    const secondBulletin = JSON.parse(String(secondManifestBroadcast.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(secondBulletin.seq).toBe(2);
+  });
+
   it('includes reader device keys registered for an active subscriber account', async () => {
     const { relay, hive, reader } = await setup();
     const extra = await makeReaderKeyPair();

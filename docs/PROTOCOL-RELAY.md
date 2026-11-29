@@ -132,10 +132,11 @@ the period is already `v: 2`, the relay publishes a sharded manifest:
 
 ### 3.1.1 Reuse and cleanup
 
-The relay remains append-only for its manifests: each issuance advances the
-inner `seq` and normally uses a new permlink. A creator dashboard may reuse a
-creator-authored permlink with a higher inner `seq`; readers MUST rank by the
-inner sequence, not the suffix.
+The relay reuses its current manifest permlink: each issuance advances the inner
+`seq` and edits that comment. It falls back to a new permlink only when its
+previous manifest was deleted or never existed. A creator dashboard does the same
+for creator-authored manifests. Readers MUST rank by the inner sequence, not the
+permlink suffix.
 
 After a newer manifest is published, the relay deletes **its own** superseded
 comments for the current period: older manifests, older parts, and shard

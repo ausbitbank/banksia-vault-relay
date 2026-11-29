@@ -683,7 +683,16 @@ export class Relay {
       return this.sign(payload, this.secrets.postingWif);
     };
 
-    const base = bulletinPermlink(period, seq);
+    // Reuse the relay's current manifest comment when it is still live. The
+    // signed `seq` advances inside that same permlink; a new comment is only
+    // needed when there is no prior relay manifest or it was deleted.
+    const previousPermlink = latest && latest.state === 'published'
+      ? (latest.manifest_permlink || bulletinPermlink(period, latest.seq))
+      : '';
+    const reusePermlink = previousPermlink && (await this.commentIsLive(previousPermlink))
+      ? previousPermlink
+      : '';
+    const base = reusePermlink || bulletinPermlink(period, seq);
     const ops: Array<{ kind: 'manifest' | 'part'; permlink: string; body: unknown }> = [];
     let manifest: unknown;
     let parts: Array<{ permlink: string; hash: string; entries: number; part: unknown }> = [];
@@ -783,6 +792,7 @@ export class Relay {
       period,
       seq,
       manifest,
+      manifestPermlink: base,
       ringId: this.ringId,
       parts,
       shards: plannedShards.map(shard => ({
@@ -816,11 +826,44 @@ export class Relay {
     };
   }
 
-  private async commentExists (permlink: string): Promise<boolean> {
+  private async commentIsLive (permlink: string): Promise<boolean> {
     try {
       const post = await this.hive.getContent(this.config.relayAccount, permlink);
-      return Boolean(post && String(post.author || '').toLowerCase() === this.config.relayAccount &&
-        String(post.permlink || '') === permlink);
+      return Boolean(post &&
+        String(post.author || '').toLowerCase() === this.config.relayAccount &&
+        String(post.permlink || '') === permlink &&
+        (post as Record<string, unknown>).deleted !== true);
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * True when the on-chain comment already carries the exact intended payload.
+   *
+   * A reused manifest permlink exists before the new sequence is published, so
+   * existence alone is not enough: an edit must still be broadcast. Comparing
+   * canonical metadata makes retries idempotent without skipping a real edit.
+   */
+  private async commentMatches (permlink: string, body: Record<string, unknown>): Promise<boolean> {
+    try {
+      const post = await this.hive.getContent(this.config.relayAccount, permlink);
+      if (!post ||
+        String(post.author || '').toLowerCase() !== this.config.relayAccount ||
+        String(post.permlink || '') !== permlink ||
+        (post as Record<string, unknown>).deleted === true) {
+        return false;
+      }
+      let existing = post.json_metadata;
+      let intended = body.json_metadata;
+      if (typeof existing === 'string') {
+        try { existing = JSON.parse(existing) as Record<string, unknown>; } catch { return false; }
+      }
+      if (typeof intended === 'string') {
+        try { intended = JSON.parse(intended) as Record<string, unknown>; } catch { return false; }
+      }
+      if (!isPlainObject(existing) || !isPlainObject(intended)) return false;
+      return canonicalJson(existing) === canonicalJson(intended);
     } catch {
       return false;
     }
@@ -852,7 +895,9 @@ export class Relay {
     const plan = planRelayCleanup({
       replies,
       current: useNewest && newest ? newest.bulletin : manifest,
-      currentPermlink: useNewest && newest ? newest.permlink : bulletinPermlink(period, latest.seq),
+      currentPermlink: useNewest && newest
+        ? newest.permlink
+        : (latest.manifest_permlink || bulletinPermlink(period, latest.seq)),
       blog: this.config.blog,
       period,
       signer: this.config.relayAccount,
@@ -881,19 +926,19 @@ export class Relay {
     this.db.markBulletinPublishing(bulletinId);
 
     for (const item of this.db.pendingOutbox(bulletinId)) {
+      const body = JSON.parse(item.body_json) as Record<string, unknown>;
       try {
-        if (await this.commentExists(item.permlink)) {
+        if (await this.commentMatches(item.permlink, body)) {
           this.db.markOutboxDone(item.id, new Date(this.clock.now()));
           this.logger.info('Outbox item already on chain; marked done.', { permlink: item.permlink });
           continue;
         }
-        const body = JSON.parse(item.body_json) as Record<string, unknown>;
         await this.hive.broadcastOperations([['comment', body]], this.secrets.postingWif);
         this.db.markOutboxDone(item.id, new Date(this.clock.now()));
         this.logger.info('Bulletin comment broadcast.', { permlink: item.permlink, kind: item.kind });
       } catch (error) {
         const message = (error as Error)?.message || 'broadcast failed';
-        if (await this.commentExists(item.permlink)) {
+        if (await this.commentMatches(item.permlink, body)) {
           this.db.markOutboxDone(item.id, new Date(this.clock.now()));
           continue;
         }
@@ -908,7 +953,7 @@ export class Relay {
       this.db.markBulletinPublished(bulletinId, new Date(this.clock.now()));
       this.logger.info('Delegated bulletin published.', {
         seq: row.seq,
-        permlink: bulletinPermlink(row.period, row.seq)
+        permlink: row.manifest_permlink || bulletinPermlink(row.period, row.seq)
       });
       try {
         await this.cleanupOldComments(row.period);
@@ -1155,7 +1200,7 @@ export class Relay {
       lastPaymentAt: this.lastPaymentAt || this.db.getMeta(`lastPaymentAt:${this.config.blog}`) || this.db.getMeta('lastPaymentAt') || '',
       lastBulletin: last ? {
         seq: last.seq,
-        permlink: bulletinPermlink(last.period, last.seq),
+        permlink: last.manifest_permlink || bulletinPermlink(last.period, last.seq),
         publishedAt: last.published_at || '',
         state: last.state,
         version: Number(manifest?.v || 1),

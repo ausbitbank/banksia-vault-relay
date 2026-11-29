@@ -62,9 +62,9 @@ per-relay secret files (not the generic environment variables). The suite-level
 
 ## Comment cleanup
 
-The relay reuses unchanged v2 shards, but each changed manifest/shard is a new
-comment. After a newer manifest is published it deletes its own superseded
-comments for the current period:
+The relay reuses its current manifest comment and unchanged v2 shards; only
+changed shard revisions are new comments. After a newer manifest is published it
+deletes its own superseded comments for the current period:
 
 ```bash
 node dist/cli.js cleanup

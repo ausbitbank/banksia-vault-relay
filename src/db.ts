@@ -8,6 +8,7 @@
 import { chmodSync, existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { bulletinPermlink } from './bulletin.js';
 
 export type GrantState = 'pending' | 'queued' | 'granted' | 'failed';
 export type BulletinState = 'signed' | 'publishing' | 'published' | 'failed';
@@ -35,6 +36,8 @@ export interface BulletinRow {
   seq: number;
   state: BulletinState;
   manifest_json: string;
+  /** Permlink actually used for the manifest; stable across in-place reuse. */
+  manifest_permlink: string;
   parts_json: string;
   ring_id: string;
   error: string;
@@ -77,6 +80,8 @@ export interface NewBulletin {
   period: string;
   seq: number;
   manifest: unknown;
+  /** Reused manifest permlink; defaults to the seq-derived permlink. */
+  manifestPermlink?: string;
   ringId?: string;
   parts: Array<{ permlink: string; hash: string; entries: number; part: unknown }>;
   shards?: Array<{
@@ -140,6 +145,7 @@ export class RelayDatabase {
         seq INTEGER NOT NULL,
         state TEXT NOT NULL CHECK (state IN ('signed','publishing','published','failed')),
         manifest_json TEXT NOT NULL,
+        manifest_permlink TEXT NOT NULL DEFAULT '',
         parts_json TEXT NOT NULL,
         error TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL,
@@ -186,6 +192,7 @@ export class RelayDatabase {
     `);
     this.ensureColumn('grants', 'account', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('bulletins', 'ring_id', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('bulletins', 'manifest_permlink', "TEXT NOT NULL DEFAULT ''");
   }
 
   private ensureColumn (table: string, column: string, definition: string): void {
@@ -324,14 +331,16 @@ export class RelayDatabase {
   createBulletin (input: NewBulletin, now = new Date()): number {
     const stamp = now.toISOString();
     return this.transaction(() => {
+      const manifestPermlink = input.manifestPermlink || bulletinPermlink(input.period, input.seq);
       const result = this.db.prepare(`
-        INSERT INTO bulletins (blog, period, seq, state, manifest_json, parts_json, ring_id, error, created_at, updated_at, published_at)
-        VALUES (?, ?, ?, 'signed', ?, ?, ?, '', ?, ?, NULL)
+        INSERT INTO bulletins (blog, period, seq, state, manifest_json, manifest_permlink, parts_json, ring_id, error, created_at, updated_at, published_at)
+        VALUES (?, ?, ?, 'signed', ?, ?, ?, ?, '', ?, ?, NULL)
       `).run(
         input.blog,
         input.period,
         input.seq,
         JSON.stringify(input.manifest),
+        manifestPermlink,
         JSON.stringify(input.parts),
         input.ringId || '',
         stamp,
