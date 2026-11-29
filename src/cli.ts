@@ -256,7 +256,8 @@ async function addCommand (args: ParsedArgs): Promise<number> {
 
 async function bootstrapCommand (args: ParsedArgs): Promise<number> {
   const target = configPath(args);
-  if (existsSync(target) && !boolFlag(args, 'force')) {
+  // A zero-byte placeholder is what the old runbook created before init.
+  if (existsSync(target) && readFileSync(target, 'utf8').trim().length > 0 && !boolFlag(args, 'force')) {
     throw new Error(`${target} already exists; pass --force to replace it.`);
   }
   const rl = createInterface({ input: stdin, output: stdout });
@@ -324,7 +325,7 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
 
 async function initCommand (args: ParsedArgs): Promise<number> {
   const target = configPath(args);
-  if (existsSync(target) && !boolFlag(args, 'force')) {
+  if (existsSync(target) && readFileSync(target, 'utf8').trim().length > 0 && !boolFlag(args, 'force')) {
     throw new Error(`${target} already exists; pass --force to replace it.`);
   }
   const rl = createInterface({ input: stdin, output: stdout });
