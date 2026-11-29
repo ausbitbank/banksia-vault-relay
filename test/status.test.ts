@@ -1,0 +1,70 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  buildStatusPayload,
+  estimateCapacity,
+  hpFromAccount,
+  publishStatus
+} from '../src/status.js';
+
+describe('relay account status metadata', () => {
+  it('derives HP from vesting shares and the chain ratio', () => {
+    const hp = hpFromAccount(
+      { vesting_shares: '80051.000000 VESTS' },
+      { total_vesting_fund_hive: '219909479.496 HIVE', total_vesting_shares: '352077631422.833900 VESTS' }
+    );
+    expect(hp).toBeGreaterThan(49);
+    expect(hp).toBeLessThan(51);
+  });
+
+  it('raises tenant capacity as stake or delegations raise max RC', () => {
+    const small = estimateCapacity({ hp: 50, maxRc: 85_000_000_000 });
+    const large = estimateCapacity({ hp: 500, maxRc: 850_000_000_000 });
+    expect(large.max_tenants).toBeGreaterThan(small.max_tenants);
+    expect(small.max_tenants).toBeGreaterThan(0);
+    expect(small.rc_per_day).toBe(Math.round(85_000_000_000 / 5));
+  });
+
+  it('reserves RC for the status heartbeat', () => {
+    const fast = estimateCapacity({ hp: 100, maxRc: 160_000_000_000, statusPublishMs: 15 * 60 * 1000 });
+    const slow = estimateCapacity({ hp: 100, maxRc: 160_000_000_000, statusPublishMs: 6 * 60 * 60 * 1000 });
+    expect(slow.max_tenants).toBeGreaterThan(fast.max_tenants);
+  });
+
+  it('writes the snapshot under banksia.io.vault_relay and keeps other keys', async () => {
+    const broadcast = vi.fn(async () => ({}));
+    const hive = {
+      getAccount: async () => ({
+        name: 'ausbit-relay',
+        posting_json_metadata: JSON.stringify({
+          profile: { name: 'Relay' },
+          'banksia.io': { blog: { vault: { enabled: false } } }
+        })
+      }),
+      broadcastOperations: broadcast
+    };
+    const status = buildStatusPayload({
+      relayAccount: 'ausbit-relay',
+      portal: 'https://relay.ausbit.dev',
+      tenants: 3,
+      capacity: estimateCapacity({ hp: 50, maxRc: 85_000_000_000 }),
+      relays: [],
+      startedAt: Date.now() - 60_000
+    });
+    await publishStatus({ hive: hive as never, account: 'ausbit-relay', wif: '5H-test', status });
+    expect(broadcast).toHaveBeenCalledTimes(1);
+    const [operations, wif] = broadcast.mock.calls[0]!;
+    expect(wif).toBe('5H-test');
+    const [name, body] = (operations as Array<[string, Record<string, unknown>]>)[0]!;
+    expect(name).toBe('account_update2');
+    expect(body.json_metadata).toBe('');
+    const metadata = JSON.parse(String(body.posting_json_metadata));
+    expect(metadata.profile.name).toBe('Relay');
+    expect(metadata['banksia.io'].blog.vault.enabled).toBe(false);
+    expect(metadata['banksia.io'].vault_relay).toMatchObject({
+      v: 1,
+      relay_account: 'ausbit-relay',
+      portal: 'https://relay.ausbit.dev',
+      tenants: 3
+    });
+  });
+});

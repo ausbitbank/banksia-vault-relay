@@ -24,6 +24,7 @@ import { Logger } from './logger.js';
 import { Relay } from './relay.js';
 import { startAdminServer } from './server.js';
 import { publicKeyForWif } from './signing.js';
+import { buildStatusPayload, publishStatus, readRelayCapacity } from './status.js';
 import { VERSION } from './server.js';
 import { base64UrlEncode, randomBytes } from './crypto.js';
 
@@ -166,7 +167,8 @@ function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, u
       hive: relay.hive,
       bulletin: relay.bulletin
     })),
-    portal: suite.portal
+    portal: suite.portal,
+    statusPublishMs: suite.statusPublishMs
   };
 }
 
@@ -318,6 +320,7 @@ async function bootstrapCommand (args: ParsedArgs): Promise<number> {
       },
       dryRun: false,
       portal: portalUrl,
+      statusPublishMs: 6 * 60 * 60 * 1000,
       relays: []
     };
     const config = normalizeSuiteConfig(rawConfig, dirname(target));
@@ -562,8 +565,50 @@ async function runCommand (args: ParsedArgs): Promise<number> {
     logger
   }));
   let server: Awaited<ReturnType<typeof startAdminServer>> | null = null;
+  let statusTimer: ReturnType<typeof setInterval> | null = null;
+  const startedAt = Date.now();
+
+  const publish = async (): Promise<void> => {
+    const config = suite.relays[0];
+    const relaySecrets = config ? secrets.relays.get(config.id) : null;
+    if (!config || !relaySecrets || !suite.statusPublishMs) return;
+    const capacity = await readRelayCapacity(new HiveClient(config.hive), config.relayAccount, {
+      statusPublishMs: suite.statusPublishMs,
+      shards: config.bulletin.v2 ? 1 : 0
+    });
+    const payload = buildStatusPayload({
+      relayAccount: config.relayAccount,
+      portal: suite.portal,
+      tenants: relays.length,
+      capacity,
+      relays: relays.map(relay => {
+        const status = relay.status();
+        return {
+          blog: status.blog,
+          ok: status.ok,
+          certificate: status.certificate.valid,
+          period: status.period,
+          pending: status.pendingGrants,
+          last_block: status.lastBlock
+        };
+      }),
+      startedAt
+    });
+    await publishStatus({
+      hive: new HiveClient(config.hive),
+      account: config.relayAccount,
+      wif: relaySecrets.postingWif,
+      status: payload
+    });
+    logger.info('Published relay status metadata.', {
+      account: config.relayAccount,
+      tenants: payload.tenants,
+      capacity: payload.capacity.max_tenants
+    });
+  };
 
   const shutdown = (signal: string): void => {
+    if (statusTimer) clearInterval(statusTimer);
     logger.info('Shutting down.', { signal, relays: relays.length });
     for (const relay of relays) relay.shutdown();
     if (server) server.close();
@@ -583,6 +628,15 @@ async function runCommand (args: ParsedArgs): Promise<number> {
         logger
       });
       logger.info('Admin server listening.', { host: suite.admin.host, port: suite.admin.port, relays: relays.length });
+    }
+    if (suite.statusPublishMs > 0) {
+      const tick = (): void => {
+        void publish().catch(error => logger.warn('Relay status publish failed.', {
+          error: (error as Error)?.message || 'unknown'
+        }));
+      };
+      tick();
+      statusTimer = setInterval(tick, suite.statusPublishMs);
     }
     await Promise.all(relays.map(relay => relay.run()));
     return 0;

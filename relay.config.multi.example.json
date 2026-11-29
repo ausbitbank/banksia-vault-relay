@@ -49,5 +49,6 @@
       "secretFile": "data/secrets/bob.env"
     }
   ],
-  "portal": "https://relay.example.com"
+  "portal": "https://relay.example.com",
+  "statusPublishMs": 21600000
 }
