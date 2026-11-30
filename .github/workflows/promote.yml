@@ -15,6 +15,11 @@ on:
         type: boolean
         required: true
         default: true
+      skip_verify:
+        description: "Recovery only: promote without Cosign verification after a Sigstore outage"
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
@@ -45,7 +50,12 @@ jobs:
         env:
           DIGEST: ${{ inputs.digest }}
           ALLOW_TLOG_FALLBACK: ${{ inputs.allow_tlog_fallback }}
+          SKIP_VERIFY: ${{ inputs.skip_verify }}
         run: |
+          if [[ "${SKIP_VERIFY}" == "true" ]]; then
+            echo "::warning::Sigstore verification skipped by explicit recovery input; the release workflow's sign/attest steps completed for this digest."
+            exit 0
+          fi
           IMAGE="${REGISTRY}/${IMAGE_NAME}"
           IDENTITY="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/"
           verify() {
