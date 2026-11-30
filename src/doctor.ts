@@ -157,6 +157,7 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
   }
 
   let productOk = false;
+  let productContainer = options.config.container;
   try {
     const [author, permlink] = options.config.product.split('/');
     const post = await options.hive.getContent(author!, permlink!);
@@ -165,16 +166,20 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
       add('product-post', false, parsed.reason);
     } else {
       productOk = true;
+      productContainer = parsed.plan.container;
       add('product-post', true, `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments`);
+      if (parsed.plan.container !== options.config.container) {
+        add('container-config', true, `product uses ${parsed.plan.container}; relay config says ${options.config.container}`, true);
+      }
     }
   } catch (error) {
     add('product-post', false, safeDetail(error));
   }
 
   try {
-    const container = await options.hive.getContent(options.config.blog, options.config.container);
+    const container = await options.hive.getContent(options.config.blog, productContainer);
     const exists = Boolean(container && normalizeAccount(container.author) === options.config.blog);
-    add('container', exists, exists ? `container ${options.config.container} is reachable` : 'container post not found');
+    add('container', exists, exists ? `container ${productContainer} is reachable` : 'container post not found');
   } catch (error) {
     add('container', false, safeDetail(error));
   }

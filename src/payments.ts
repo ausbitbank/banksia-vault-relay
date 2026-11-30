@@ -78,6 +78,21 @@ export function formatHbd (value: unknown): string | null {
   return `${Math.floor(milli / 1000)}.${String(milli % 1000).padStart(3, '0')} HBD`;
 }
 
+function hasSubscription (value: unknown): boolean {
+  return value === 1 || value === true || String(value) === '1';
+}
+
+function productTags (value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const tags: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const tag = item.trim().toLowerCase();
+    if (tag && !tags.includes(tag)) tags.push(tag);
+  }
+  return tags;
+}
+
 function parseMetadata (value: unknown): Record<string, unknown> | null {
   let metadata = value;
   if (typeof metadata === 'string') {
@@ -117,9 +132,11 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
 
   const metadata = parseMetadata(post);
   if (!metadata) return { ok: false, reason: 'product-metadata' };
-  if (metadata.content_type !== 'product') return { ok: false, reason: 'product-type' };
-  if (metadata.currency !== 'HIVE:HBD') return { ok: false, reason: 'product-currency' };
-  if (!metadata.subscription && metadata.subscription !== 1) return { ok: false, reason: 'product-not-subscription' };
+  if (String(metadata.content_type || '').toLowerCase() !== 'product') return { ok: false, reason: 'product-type' };
+  if (String(metadata.currency || '').toUpperCase() !== 'HIVE:HBD') return { ok: false, reason: 'product-currency' };
+  if (!hasSubscription(metadata.subscription)) return { ok: false, reason: 'product-not-subscription' };
+  // The relay only issues for an active product. The app may still display a
+  // paused/sold-out product (status 2/3) but the subscribe flow requires 1.
   const status = Number(metadata.status);
   if (status !== 1) return { ok: false, reason: 'product-inactive' };
   const recurrence = Number(metadata.subscription_recurrence);
@@ -129,7 +146,15 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
   const amount = formatHbd(metadata.price);
   if (!amount) return { ok: false, reason: 'product-price' };
 
-  const extension = isPlainObject(metadata.banksia_vault_product) ? metadata.banksia_vault_product : {};
+  const rawExtension = metadata.banksia_vault_product;
+  if (rawExtension !== undefined && rawExtension !== null && !isPlainObject(rawExtension)) {
+    return { ok: false, reason: 'product-vault' };
+  }
+  const extension = isPlainObject(rawExtension) ? rawExtension : {};
+  if (extension.v !== undefined && extension.v !== 1) return { ok: false, reason: 'product-vault' };
+  const vaultMarked = isPlainObject(rawExtension) ||
+    productTags(metadata.tags).some(tag => tag === 'membership' || tag === 'vault');
+  if (!vaultMarked) return { ok: false, reason: 'product-vault' };
   const plan = typeof extension.plan === 'string' && PLAN_RE.test(extension.plan) ? extension.plan : 'member';
   const container = typeof extension.container === 'string' && PERMLINK_RE.test(extension.container)
     ? extension.container
@@ -173,7 +198,8 @@ export function parseVaultMemo (memo: unknown): VaultMemo | null {
   if (!Number.isInteger(parsed.quantity) || Number(parsed.quantity) < 1) return null;
   const banksia = parsed.banksia;
   if (!isPlainObject(banksia) || banksia.v !== 1) return null;
-  if (typeof banksia.plan !== 'string' || !PLAN_RE.test(banksia.plan.toLowerCase())) return null;
+  const plan = typeof banksia.plan === 'string' ? banksia.plan.trim().toLowerCase() : '';
+  if (!PLAN_RE.test(plan)) return null;
   if (typeof banksia.reader_key !== 'string' || !READER_KEY_RE.test(banksia.reader_key)) return null;
   if (typeof banksia.sub !== 'string' || !SUB_RE.test(banksia.sub)) return null;
   let giftFor: string | null = null;
@@ -187,7 +213,7 @@ export function parseVaultMemo (memo: unknown): VaultMemo | null {
     quantity: Number(parsed.quantity),
     banksia: {
       v: 1,
-      plan: banksia.plan.toLowerCase(),
+      plan,
       reader_key: banksia.reader_key,
       sub: banksia.sub,
       gift_for: giftFor
@@ -387,13 +413,22 @@ export async function verifyPayment (
   };
 }
 
-/** ISO expiry matching the v1 issuer policy: recurrence + 24h grace, or 31 days. */
+/**
+ * ISO expiry matching the app issuer policy: the plan recurrence plus a 24h
+ * grace window for both one-time transfers and recurring fills. Only a legacy
+ * payment with no recurrence keeps the 31-day fallback. A one-time payment must
+ * buy the same period as one recurrence (a weekly plan buys a week), never a
+ * fixed month.
+ */
 export function grantExpiry (payment: VerifiedPayment, plan: PaymentPlan): string {
   const time = timestampMs(payment.timestamp);
   if (!time) return '';
-  if (payment.type === 'transfer') return new Date(time + 31 * 24 * 60 * 60 * 1000).toISOString();
-  const recurrence = payment.recurrence || plan.recurrence;
-  if (!recurrence) return '';
+  const recurrence = plan.recurrence || payment.recurrence;
+  if (!recurrence) {
+    return payment.type === 'transfer'
+      ? new Date(time + 31 * 24 * 60 * 60 * 1000).toISOString()
+      : '';
+  }
   return new Date(time + recurrence * 60 * 60 * 1000 + 24 * 60 * 60 * 1000).toISOString();
 }
 

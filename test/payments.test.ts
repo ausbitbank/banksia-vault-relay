@@ -43,15 +43,65 @@ describe('product plan derivation', () => {
     const foreign = productPost({ author: 'mallory' });
     expect(parseProductPost(foreign, { author: BLOG, permlink: 'membership' }).ok).toBe(false);
   });
+
+  it('requires the same Vault marker and subscription flag as the app', () => {
+    const base = JSON.parse(String(productPost().json_metadata));
+    const untagged = productPost({
+      json_metadata: JSON.stringify({ ...base, tags: ['writing'], banksia_vault_product: undefined })
+    });
+    expect(parseProductPost(untagged).ok).toBe(false);
+    const tagged = productPost({
+      json_metadata: JSON.stringify({ ...base, tags: ['vault'], banksia_vault_product: undefined })
+    });
+    expect(parseProductPost(tagged).ok).toBe(true);
+    const badSubscription = productPost({
+      json_metadata: JSON.stringify({ ...base, subscription: '0' })
+    });
+    expect(parseProductPost(badSubscription).ok).toBe(false);
+    const normalised = productPost({
+      json_metadata: JSON.stringify({ ...base, content_type: 'Product', currency: 'hive:hbd' })
+    });
+    expect(parseProductPost(normalised).ok).toBe(true);
+  });
 });
 
 describe('payment verification', () => {
-  it('accepts a one-time transfer and derives the 31-day expiry', async () => {
+  it('gives a one-time transfer the plan period plus 24h grace', async () => {
     const result = await verifyPayment(paymentRow({ readerKey }), plan);
     expect(result.ok).toBe(true);
     expect(result.readerKey).toBe(readerKey);
     expect(result.amount).toBe('5.000 HBD');
-    expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + 31 * 86_400_000).toISOString());
+    expect(grantExpiry(result, plan)).toBe(new Date(Date.parse(result.timestamp) + (730 + 24) * 3_600_000).toISOString());
+  });
+
+  it('gives a one-time transfer the actual plan recurrence, not a fixed month', async () => {
+    const weekly = { ...plan, recurrence: 168 };
+    const result = await verifyPayment(paymentRow({ readerKey }), weekly);
+    expect(result.ok).toBe(true);
+    expect(grantExpiry(result, weekly)).toBe(new Date(Date.parse(result.timestamp) + (168 + 24) * 3_600_000).toISOString());
+  });
+
+  it('keeps the 31-day fallback only for a legacy transfer with no recurrence', () => {
+    const legacy = { ...plan, recurrence: 0 };
+    const payment = {
+      type: 'transfer' as const,
+      timestamp: '2026-11-29T14:58:24.000Z',
+      recurrence: 0
+    } as Parameters<typeof grantExpiry>[0];
+    expect(grantExpiry(payment, legacy)).toBe(new Date(Date.parse(payment.timestamp) + 31 * 86_400_000).toISOString());
+    const fill = { ...payment, type: 'fill_recurrent_transfer' as const };
+    expect(grantExpiry(fill, legacy)).toBe('');
+  });
+
+  it('trims whitespace from the memo plan like the app', async () => {
+    const row = paymentRow({ readerKey });
+    const body = (row[1] as { op: [string, { memo: string }] }).op[1];
+    const memo = JSON.parse(body.memo);
+    memo.banksia.plan = '  member  ';
+    body.memo = JSON.stringify(memo);
+    const result = await verifyPayment(row, plan);
+    expect(result.ok).toBe(true);
+    expect(result.plan).toBe('member');
   });
 
   it('normalises zone-less Hive timestamps to UTC', async () => {

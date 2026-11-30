@@ -315,6 +315,11 @@ export class Relay {
     if (changed) this.logger.warn('Relay certificate is not usable; issuance is stopped.', { reason });
   }
 
+  /** Container the product declares; readers follow this, not relay config. */
+  private container (): string {
+    return this.productCache?.plan.container || this.config.container;
+  }
+
   /** Fetch and parse the chain product, with a short TTL. */
   async getPlan (force = false): Promise<PaymentPlan> {
     const now = this.clock.now();
@@ -582,7 +587,7 @@ export class Relay {
   private async nextSeq (period: string): Promise<number> {
     let onChain = 0;
     try {
-      const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
+      const replies = await this.hive.getContentReplies(this.config.blog, this.container());
       for (const reply of replies) {
         // A reused manifest keeps its old permlink while the signed sequence
         // inside advances, so prefer the metadata sequence over the suffix.
@@ -733,7 +738,7 @@ export class Relay {
   private commentOperation (permlink: string, metadata: Record<string, unknown>, body: string): [string, Record<string, unknown>] {
     return ['comment', {
       parent_author: this.config.blog,
-      parent_permlink: this.config.container,
+      parent_permlink: this.container(),
       author: this.config.relayAccount,
       permlink,
       title: '',
@@ -989,7 +994,7 @@ export class Relay {
     } catch {
       return 0;
     }
-    const replies = await this.hive.getContentReplies(this.config.blog, this.config.container);
+    const replies = await this.hive.getContentReplies(this.config.blog, this.container());
     const newest = newestReplyBulletin(replies, period, [this.config.blog, this.config.relayAccount]);
     const dbSeq = isPlainObject(manifest) ? Number(manifest.seq) : 0;
     // If the creator (or another run) has published a newer manifest, delete
