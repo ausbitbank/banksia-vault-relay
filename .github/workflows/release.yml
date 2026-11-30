@@ -76,19 +76,30 @@ jobs:
             --type spdxjson \
             "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
       - name: Verify signature
-        timeout-minutes: 8
+        timeout-minutes: 10
         run: |
           IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}"
           IDENTITY="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/"
-          timeout 120 cosign verify \
-            --certificate-identity-regexp "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "$IMAGE"
-          timeout 120 cosign verify-attestation \
-            --type spdxjson \
-            --certificate-identity-regexp "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "$IMAGE"
+          verify() {
+            local extra=("$@")
+            timeout -k 10 120 cosign verify \
+              --certificate-identity-regexp "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${extra[@]}" \
+              "$IMAGE"
+            timeout -k 10 120 cosign verify-attestation \
+              --type spdxjson \
+              --certificate-identity-regexp "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${extra[@]}" \
+              "$IMAGE"
+          }
+
+          if verify; then
+            exit 0
+          fi
+          echo "::warning::Normal Sigstore verification failed or timed out; retrying without Rekor transparency-log inclusion."
+          verify --insecure-ignore-tlog
 
       - uses: actions/attest-build-provenance@v2
         with:

@@ -1,6 +1,6 @@
 {
   "name": "banksia-vault-relay",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Optional self-hosted Banksia Vault relay: watches verified HBD payments and publishes delegated grant bulletins while the creator is offline.",
   "license": "Unlicense",
   "type": "module",

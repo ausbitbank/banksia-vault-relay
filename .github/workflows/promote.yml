@@ -60,12 +60,12 @@ jobs:
           IDENTITY="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/"
           verify() {
             local extra=("$@")
-            timeout 90 cosign verify \
+            timeout -k 10 90 cosign verify \
               --certificate-identity-regexp "$IDENTITY" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               "${extra[@]}" \
               "${IMAGE}@${DIGEST}"
-            timeout 90 cosign verify-attestation \
+            timeout -k 10 90 cosign verify-attestation \
               --type spdxjson \
               --certificate-identity-regexp "$IDENTITY" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
