@@ -3,6 +3,10 @@
 Status: **v0.2.0-rc.2, optional extension.** The base protocol remains
 `banksia.vault@1`; a deployment without a relay must behave exactly as before.
 
+- **Normative base protocol:** [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md)
+- **App-side companion:** [`vault-relay.md`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-relay.md)
+- **Hosting design:** [`vault-relay-hosting.md`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-relay-hosting.md)
+
 The relay is a dedicated Hive account that watches verified HBD payments for one
 creator blog and publishes delegated grant bulletins while the creator is
 offline. It never receives the creator's posting/active key, never moves funds,

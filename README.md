@@ -11,7 +11,8 @@ signed delegated grant bulletins while the creator is offline.
 - Content-key custody is the trust boundary: a compromised relay can leak
   content or issue free grants, but cannot post as the creator or move funds.
 
-Spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
+Base spec: [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md).
+Relay spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
 [`docs/OPERATIONS.md`](docs/OPERATIONS.md). Threat model:
 [`docs/SECURITY.md`](docs/SECURITY.md). Companion main-app changes:
 [`docs/INTEGRATION.md`](docs/INTEGRATION.md).
