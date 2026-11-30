@@ -3,6 +3,14 @@ name: edge
 on:
   push:
     branches: [main]
+    paths:
+      - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'tsconfig.json'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - '.github/workflows/edge.yml'
   workflow_dispatch:
 
 permissions:
