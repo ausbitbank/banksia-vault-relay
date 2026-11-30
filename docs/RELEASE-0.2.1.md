@@ -19,7 +19,7 @@ Patch release on top of v0.2.0.
 
 - Tag: `v0.2.1`
 - Channels: `latest`, `stable` (same signed digest)
-- Digest: `__DIGEST__`
+- Digest: `sha256:72c6287d6bec2e6ab82d3c582f8fb30076e13b22c692c48c8234b3c88285ed0b`
 
 Verify:
 
