@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildRelayBulletinBundle,
   bulletinPermlink,
+  compactShardEntry,
+  expandShardEntry,
   mergeVerifiedParts,
   verifyRelayBulletin,
   type BulletinEntry
@@ -31,6 +33,24 @@ async function entriesFor (count: number, period: string): Promise<{ entries: Bu
   }
   return { entries, readers };
 }
+
+describe('v2 shard entry tiers', () => {
+  it('carries a non-member tier and expands legacy five-element tuples as member', () => {
+    const entry: BulletinEntry = {
+      rkt: 'a'.repeat(16),
+      epk: 'epk',
+      iv: 'iv',
+      ct: 'ct',
+      tier: 'patron',
+      expires: '2026-12-27T00:00:00Z'
+    };
+    const tuple = compactShardEntry(entry);
+    expect(tuple).toHaveLength(6);
+    expect(tuple?.[5]).toBe('patron');
+    expect(expandShardEntry(tuple)).toMatchObject({ tier: 'patron' });
+    expect(expandShardEntry(tuple?.slice(0, 5))).toMatchObject({ tier: 'member' });
+  });
+});
 
 describe('relay-authored bulletins', () => {
   it('signs, verifies and decrypts a single bulletin', async () => {

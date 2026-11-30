@@ -63,6 +63,23 @@ describe('product plan derivation', () => {
     });
     expect(parseProductPost(normalised).ok).toBe(true);
   });
+
+  it('reads the grant tier from the product extension, defaulting to the plan id', () => {
+    const base = JSON.parse(String(productPost().json_metadata));
+    const tiered = productPost({
+      json_metadata: JSON.stringify({
+        ...base,
+        banksia_vault_product: { ...base.banksia_vault_product, plan: 'patron', tier: 'gold' }
+      })
+    });
+    const parsed = parseProductPost(tiered);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.plan).toMatchObject({ plan: 'patron', tier: 'gold' });
+
+    const defaultTier = parseProductPost(productPost());
+    expect(defaultTier.ok).toBe(true);
+    if (defaultTier.ok) expect(defaultTier.plan.tier).toBe('member');
+  });
 });
 
 describe('payment verification', () => {

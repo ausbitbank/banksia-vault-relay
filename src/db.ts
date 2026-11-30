@@ -75,6 +75,29 @@ export interface NewGrant {
   payment: unknown;
 }
 
+export interface GiftRow {
+  txid: string;
+  blog: string;
+  account: string;
+  sub: string;
+  period: string;
+  expires: string;
+  payment_json: string;
+  state: 'pending' | 'issued' | 'expired';
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NewGiftPayment {
+  txid: string;
+  blog: string;
+  account: string;
+  sub: string;
+  period: string;
+  expires: string;
+  payment: unknown;
+}
+
 export interface NewBulletin {
   blog: string;
   period: string;
@@ -140,6 +163,19 @@ export class RelayDatabase {
       CREATE INDEX IF NOT EXISTS idx_grants_state_created ON grants(state, created_at);
       CREATE INDEX IF NOT EXISTS idx_grants_blog_state_created ON grants(blog, state, created_at);
       CREATE INDEX IF NOT EXISTS idx_grants_blog_state_expires ON grants(blog, state, expires);
+      CREATE TABLE IF NOT EXISTS gift_payments (
+        txid TEXT PRIMARY KEY,
+        blog TEXT NOT NULL,
+        account TEXT NOT NULL,
+        sub TEXT NOT NULL,
+        period TEXT NOT NULL,
+        expires TEXT NOT NULL,
+        payment_json TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('pending','issued','expired')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_gift_payments_blog_state ON gift_payments(blog, state, expires);
       CREATE TABLE IF NOT EXISTS bulletins (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         blog TEXT NOT NULL,
@@ -262,13 +298,69 @@ export class RelayDatabase {
   }
 
   knownTxids (blog: string): Set<string> {
-    const rows = this.db.prepare('SELECT txid FROM grants WHERE blog = ?').all(blog) as Array<{ txid: string }>;
+    const rows = this.db.prepare(`
+      SELECT txid FROM grants WHERE blog = ?
+      UNION
+      SELECT txid FROM gift_payments WHERE blog = ?
+    `).all(blog, blog) as Array<{ txid: string }>;
     return new Set(rows.map(row => row.txid));
   }
 
-  /** Point lookup for a payment that is already granted (no bulk history load). */
+  /** Point lookup for a payment that is already granted or queued as a gift. */
   hasTxid (txid: string): boolean {
-    return Boolean(this.db.prepare('SELECT 1 AS found FROM grants WHERE txid = ?').get(txid));
+    return Boolean(this.db.prepare(`
+      SELECT 1 AS found FROM grants WHERE txid = ?
+      UNION ALL
+      SELECT 1 AS found FROM gift_payments WHERE txid = ?
+      LIMIT 1
+    `).get(txid, txid));
+  }
+
+  /**
+   * Record a gift payment. A recipient may not have registered a reader key
+   * yet, so the payment is held until a device appears or the grant expires.
+   */
+  insertGiftPayment (gift: NewGiftPayment, now = new Date()): boolean {
+    const stamp = now.toISOString();
+    const result = this.db.prepare(`
+      INSERT OR IGNORE INTO gift_payments
+        (txid, blog, account, sub, period, expires, payment_json, state, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+    `).run(
+      gift.txid,
+      gift.blog,
+      gift.account,
+      gift.sub,
+      gift.period,
+      gift.expires,
+      JSON.stringify(gift.payment),
+      stamp,
+      stamp
+    ) as { changes: number };
+    return Number(result.changes) > 0;
+  }
+
+  pendingGiftPayments (blog: string, nowIso: string): GiftRow[] {
+    return this.db.prepare(`
+      SELECT * FROM gift_payments
+      WHERE blog = ? AND state = 'pending' AND expires > ?
+      ORDER BY created_at, txid
+    `).all(blog, nowIso) as unknown as GiftRow[];
+  }
+
+  expireGiftPayments (blog: string, nowIso: string): number {
+    const result = this.db.prepare(`
+      UPDATE gift_payments SET state = 'expired', updated_at = ?
+      WHERE blog = ? AND state = 'pending' AND expires <= ?
+    `).run(nowIso, blog, nowIso) as { changes: number };
+    return Number(result.changes) || 0;
+  }
+
+  markGiftIssued (txid: string, now = new Date()): void {
+    this.db.prepare(`
+      UPDATE gift_payments SET state = 'issued', updated_at = ?
+      WHERE txid = ? AND state = 'pending'
+    `).run(now.toISOString(), txid);
   }
 
   pendingGrants (blog: string): GrantRow[] {

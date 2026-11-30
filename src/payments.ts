@@ -25,6 +25,8 @@ export interface PaymentPlan {
   executions: number;
   container: string;
   plan: string;
+  /** Entitlement tier bound into the grant header; defaults to the plan id. */
+  tier: string;
   archive: string;
   status: number;
 }
@@ -156,6 +158,8 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
     productTags(metadata.tags).some(tag => tag === 'membership' || tag === 'vault');
   if (!vaultMarked) return { ok: false, reason: 'product-vault' };
   const plan = typeof extension.plan === 'string' && PLAN_RE.test(extension.plan) ? extension.plan : 'member';
+  const rawTier = typeof extension.tier === 'string' ? extension.tier.trim() : '';
+  const tier = PLAN_RE.test(rawTier) ? rawTier : plan;
   const container = typeof extension.container === 'string' && PERMLINK_RE.test(extension.container)
     ? extension.container
     : 'banksia-vault';
@@ -176,6 +180,7 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
       executions,
       container,
       plan,
+      tier,
       archive,
       status
     }

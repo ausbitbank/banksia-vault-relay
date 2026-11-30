@@ -64,8 +64,16 @@ export interface RelayBulletin {
   sig?: string;
 }
 
-/** Compact v2 shard tuple: [rktB64u, epk, iv, ct, expiresEpochSeconds]. */
-export type ShardTuple = [string, string, string, string, number];
+/**
+ * Compact v2 shard tuple: [rktB64u, epk, iv, ct, expiresEpochSeconds].
+ *
+ * A sixth element carries the grant tier when it is not `member`, so v2 no
+ * longer loses the value that is bound into the HKDF info and AES-GCM AAD.
+ * Five-element tuples remain valid and expand as `member`.
+ */
+export type ShardTuple =
+  | [string, string, string, string, number]
+  | [string, string, string, string, number, string];
 
 export interface BulletinShard {
   v: 2;
@@ -180,23 +188,26 @@ export function compactShardEntry (entry: BulletinEntry): ShardTuple | null {
   if (!rkt || typeof entry.epk !== 'string' || typeof entry.iv !== 'string' || typeof entry.ct !== 'string') return null;
   const expires = expiresEpoch(String(entry.expires || ''));
   if (!expires) return null;
+  const tier = typeof entry.tier === 'string' ? entry.tier.trim() : '';
+  if (tier && tier !== 'member') return [rkt, entry.epk, entry.iv, entry.ct, expires, tier];
   return [rkt, entry.epk, entry.iv, entry.ct, expires];
 }
 
 /** Expand a v2 tuple into the full reader entry shape. */
 export function expandShardEntry (tuple: unknown): BulletinEntry | null {
-  if (!Array.isArray(tuple) || tuple.length !== 5) return null;
+  if (!Array.isArray(tuple) || (tuple.length !== 5 && tuple.length !== 6)) return null;
   const rkt = expandRkt(String(tuple[0] || ''));
   const expires = epochExpires(tuple[4]);
   if (!rkt || typeof tuple[1] !== 'string' || typeof tuple[2] !== 'string' ||
     typeof tuple[3] !== 'string' || !expires) return null;
+  const tier = typeof tuple[5] === 'string' && tuple[5].trim() ? tuple[5].trim() : 'member';
   return {
     rkt,
     alg: 'P256-HKDF-SHA256-A256GCM',
     epk: tuple[1],
     iv: tuple[2],
     ct: tuple[3],
-    tier: 'member',
+    tier,
     expires
   };
 }
@@ -251,7 +262,9 @@ export async function planShardUpdates (input: {
 
   const grouped = new Map<number, ShardTuple[]>();
   for (const entry of input.entries || []) {
-    const tuple = Array.isArray(entry) && entry.length === 5 ? entry as ShardTuple : compactShardEntry(entry as BulletinEntry);
+    const tuple = Array.isArray(entry) && (entry.length === 5 || entry.length === 6)
+      ? entry as ShardTuple
+      : compactShardEntry(entry as BulletinEntry);
     if (!tuple) throw new Error('A compact shard entry could not be built.');
     const rkt = expandRkt(tuple[0]);
     if (!rkt) throw new Error('A shard entry has an invalid reader thumbprint.');

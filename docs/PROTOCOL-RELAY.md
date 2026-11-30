@@ -116,8 +116,10 @@ the period is already `v: 2`, the relay publishes a sharded manifest:
   descriptors are covered.
 - Shard comments are authored by the relay account, parented under the creator's
   container, and named `vault-<period>-s<index>-r<revision>`.
-- Shard tuples are `[rktB64u, epk, iv, ct, expiresEpochSeconds]`, sorted by
-  `rktB64u` before hashing.
+- Shard tuples are `[rktB64u, epk, iv, ct, expiresEpochSeconds]` or
+  `[rktB64u, epk, iv, ct, expiresEpochSeconds, tier]`, sorted by `rktB64u`
+  before hashing. The sixth element is written for a non-`member` tier; it is
+  part of the grant header and must not be dropped.
 - Shards are broadcast before the manifest, so a reader never sees a signed
   pointer to a missing shard.
 - Unchanged shards keep their revision/hash/permlink. A changed shard gets
@@ -153,6 +155,26 @@ Active subscriber accounts are fetched in batches of 100 and their
 subscription expiry. A payment memo reader key is always included even if the
 registry is missing. This keeps multi-device readers working when the relay, not
 the dashboard, issues the bulletin.
+
+### 3.3 Gift payments
+
+A payment whose memo has `gift_for: "<account>"` belongs to the recipient, not
+the payer. The relay cannot know the recipient's reader key from the memo, so it
+holds the payment in `gift_payments` and waits for the recipient to register a
+device key in `banksia.io.reader.devices["<blog>"]`. On each cycle it retries
+pending gifts; once at least one device key exists, it creates one grant per
+registered key for the remaining paid period and the next bulletin carries the
+entries. A gift with no device is retired when its paid period expires.
+
+`gift_payments` is also part of the transaction replay guard: a gift txid is
+known even before any grant exists.
+
+### 3.4 Grant tiers
+
+The product extension may set `tier` (defaults to the plan id). The relay wraps
+every grant header with that tier and preserves it in v1 entries and in the
+optional sixth v2 tuple element. The premium post's `banksia_vault.tier` must
+match; readers use the entry tier for the HKDF info and AES-GCM AAD.
 
 ## 4. Reader verification order
 

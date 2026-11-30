@@ -189,6 +189,31 @@ async function setup (options: { failOnce?: boolean; period?: string } = {}): Pr
   return { relay, db, hive, fixture, reader, config, plaintext, bundleText };
 }
 
+function giftRow (options: {
+  readerKey: string;
+  giftFor?: string;
+  txid?: string;
+}): unknown[] {
+  const row = paymentRow({
+    readerKey: options.readerKey,
+    txid: options.txid ?? 'd'.repeat(40)
+  });
+  const body = (row[1] as { op: [string, { memo: string }] }).op[1];
+  const memo = JSON.parse(body.memo);
+  memo.banksia.gift_for = options.giftFor ?? 'bob';
+  body.memo = JSON.stringify(memo);
+  return row;
+}
+
+function recipientAccount (name: string, keys: string[]): Record<string, unknown> {
+  return {
+    name,
+    posting_json_metadata: JSON.stringify({
+      'banksia.io': { reader: { v: 1, devices: { [BLOG]: keys } } }
+    })
+  };
+}
+
 describe('mocked Hive integration', () => {
   it('turns a verified payment into a delegated manifest and decryptable grant', async () => {
     const { relay, db, hive, fixture, reader, plaintext } = await setup();
@@ -220,6 +245,57 @@ describe('mocked Hive integration', () => {
     const header = { blog: BLOG, rkt: entry.rkt, period, tier: entry.tier, expires: entry.expires };
     const ringKey = await unwrapRingKey(entry, reader.privateKey, header, reader.publicKey);
     expect(await openKeyring(bulletin.keyring, ringKey, { blog: BLOG, period })).toEqual(plaintext.keyring);
+  });
+
+  it('issues a gift grant to the recipient registered device keys', async () => {
+    const { relay, db, hive, plaintext } = await setup();
+    const payer = await makeReaderKeyPair();
+    const recipient = await makeReaderKeyPair();
+    hive.accounts.set('bob', recipientAccount('bob', [recipient.publicKey]));
+    hive.history = [giftRow({ readerKey: payer.publicKey, giftFor: 'bob', txid: 'd'.repeat(40) })];
+
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(1);
+    expect(result.issue.issued).toBe(true);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+
+    const comment = hive.broadcasts[0]!.ops[0]![1];
+    const bulletin = JSON.parse(String(comment.json_metadata)).banksia_vault_bulletin;
+    const entry = bulletin.entries[0];
+    const header = {
+      blog: BLOG,
+      rkt: entry.rkt,
+      period: plaintext.period,
+      tier: entry.tier,
+      expires: entry.expires
+    };
+    const ringKey = await unwrapRingKey(entry, recipient.privateKey, header, recipient.publicKey);
+    expect(await openKeyring(bulletin.keyring, ringKey, { blog: BLOG, period: plaintext.period }))
+      .toEqual(plaintext.keyring);
+  });
+
+  it('holds a gift until the recipient registers a device, then issues it', async () => {
+    const { relay, db, hive } = await setup();
+    const payer = await makeReaderKeyPair();
+    const recipient = await makeReaderKeyPair();
+    hive.accounts.set('bob', { name: 'bob', posting_json_metadata: '{}' });
+    hive.history = [giftRow({ readerKey: payer.publicKey, giftFor: 'bob', txid: 'e'.repeat(40) })];
+
+    const first = await relay.cycle();
+    expect(first.payment.inserted).toBe(1);
+    expect(first.issue.issued).toBe(false);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(0);
+    expect(db.pendingGiftPayments(BLOG, new Date(Date.now() + 60_000).toISOString()))
+      .toHaveLength(1);
+
+    hive.accounts.set('bob', recipientAccount('bob', [recipient.publicKey]));
+    (relay as unknown as { deviceCache: Map<string, unknown> }).deviceCache.clear();
+
+    const second = await relay.cycle();
+    expect(second.issue.issued).toBe(true);
+    expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
+    expect(db.pendingGiftPayments(BLOG, new Date(Date.now() + 60_000).toISOString()))
+      .toHaveLength(0);
   });
 
   it('queues grants inserted under an earlier bundle period', async () => {

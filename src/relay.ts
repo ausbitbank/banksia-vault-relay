@@ -320,6 +320,11 @@ export class Relay {
     return this.productCache?.plan.container || this.config.container;
   }
 
+  /** Entitlement tier the product declares; defaults to the plan id. */
+  private tier (): string {
+    return this.productCache?.plan.tier || this.productCache?.plan.plan || 'member';
+  }
+
   /** Fetch and parse the chain product, with a short TTL. */
   async getPlan (force = false): Promise<PaymentPlan> {
     const now = this.clock.now();
@@ -523,10 +528,6 @@ export class Relay {
           }
           continue;
         }
-        if (payment.giftFor) {
-          this.logger.info('Gift payment skipped: gift issuance is not implemented.', { txid: payment.txid });
-          continue;
-        }
         if (normalizeAccount(payment.from) === this.config.blog) {
           this.logger.debug('Creator self-payment skipped.', { txid: payment.txid });
           continue;
@@ -539,6 +540,32 @@ export class Relay {
         }
         const expires = grantExpiry(payment, plan);
         if (!expires || Date.parse(expires) <= this.clock.now()) continue;
+        if (payment.giftFor) {
+          // The recipient's reader key is not in the memo. Hold the payment
+          // until a device key is registered for this blog, then issue grants
+          // to every registered device.
+          const isNewGift = this.db.insertGiftPayment({
+            txid: payment.txid,
+            blog: this.config.blog,
+            account: payment.giftFor,
+            sub: payment.sub,
+            period: this.bundle?.period || currentPeriod(this.clock.now()),
+            expires,
+            payment
+          }, new Date(this.clock.now()));
+          known.add(payment.txid);
+          if (isNewGift) {
+            inserted++;
+            this.lastPaymentAt = new Date(payment.timestamp).toISOString();
+            this.db.setMeta(`lastPaymentAt:${this.config.blog}`, this.lastPaymentAt);
+            this.logger.info('Gift payment held for a recipient device.', {
+              txid: payment.txid,
+              account: payment.giftFor,
+              expires
+            });
+          }
+          continue;
+        }
         const isNew = this.db.insertGrant({
           txid: payment.txid,
           blog: this.config.blog,
@@ -613,7 +640,7 @@ export class Relay {
   }
 
   /** Cached reader device keys for active subscriber accounts. */
-  private async registeredDevices (accounts: string[]): Promise<Map<string, string[]>> {
+  private async registeredDevices (accounts: string[], { force = false } = {}): Promise<Map<string, string[]>> {
     const now = this.clock.now();
     if (this.deviceCache.size > 2_000) {
       for (const [account, entry] of this.deviceCache) {
@@ -624,7 +651,7 @@ export class Relay {
     const missing: string[] = [];
     for (const account of accounts) {
       const cached = this.deviceCache.get(account);
-      if (cached && cached.expires > now) out.set(account, cached.keys);
+      if (!force && cached && cached.expires > now) out.set(account, cached.keys);
       else missing.push(account);
     }
     for (let offset = 0; offset < missing.length; offset += ACCOUNT_BATCH) {
@@ -651,6 +678,67 @@ export class Relay {
     return out;
   }
 
+  /**
+   * Issue grants for gift payments once the recipient has a registered reader
+   * device. A gift can arrive before the recipient has ever opened the blog, so
+   * the payment stays in `gift_payments` and is retried every cycle until it
+   * expires or a device key appears.
+   */
+  private async issueGiftGrants (): Promise<number> {
+    const now = new Date(this.clock.now());
+    const expired = this.db.expireGiftPayments(this.config.blog, now.toISOString());
+    if (expired) this.logger.info('Retired expired gift payments.', { count: expired });
+
+    const pending = this.db.pendingGiftPayments(this.config.blog, now.toISOString());
+    if (!pending.length) return 0;
+    const accounts = [...new Set(
+      pending.map(gift => normalizeAccount(gift.account)).filter(name => isHiveAccount(name))
+    )];
+    if (!accounts.length) return 0;
+    // Bypass the device cache: a recipient may have registered a key since the
+    // last cycle, and the gift is waiting on exactly that signal.
+    const devices = await this.registeredDevices(accounts, { force: true });
+    let issued = 0;
+    for (const gift of pending) {
+      const keys = devices.get(normalizeAccount(gift.account)) || [];
+      if (!keys.length) continue;
+      let payment: unknown = {};
+      try {
+        payment = JSON.parse(gift.payment_json);
+      } catch {
+        continue;
+      }
+      let created = 0;
+      let present = false;
+      for (const readerKey of keys) {
+        const rkt = await readerKeyThumbprint(readerKey);
+        const txid = `gift:${gift.txid}:${rkt}`;
+        const insertedGrant = this.db.insertGrant({
+          txid,
+          blog: this.config.blog,
+          account: gift.account,
+          readerKey,
+          sub: gift.sub,
+          period: gift.period,
+          expires: gift.expires,
+          payment
+        }, now);
+        if (insertedGrant) created++;
+        else if (this.db.hasTxid(txid)) present = true;
+      }
+      if (created || present) {
+        this.db.markGiftIssued(gift.txid, now);
+        issued += created;
+        this.logger.info('Gift grant queued.', {
+          txid: gift.txid,
+          account: gift.account,
+          grants: created
+        });
+      }
+    }
+    return issued;
+  }
+
   /** Existing wrapped entries that may be reused for this ring key. */
   private reusableEntries (): Map<string, BulletinEntry> {
     const reuse = new Map<string, BulletinEntry>();
@@ -664,13 +752,14 @@ export class Relay {
           const rkt = typeof tuple?.[0] === 'string' ? expandRkt(tuple[0]) : '';
           if (!/^[0-9a-f]{16}$/.test(rkt) || typeof tuple[1] !== 'string' || typeof tuple[2] !== 'string' ||
             typeof tuple[3] !== 'string' || !Number.isInteger(tuple[4])) continue;
+          const tier = typeof tuple[5] === 'string' && tuple[5].trim() ? tuple[5].trim() : 'member';
           reuse.set(rkt, {
             rkt,
             alg: 'P256-HKDF-SHA256-A256GCM',
             epk: tuple[1],
             iv: tuple[2],
             ct: tuple[3],
-            tier: 'member',
+            tier,
             expires: new Date(tuple[4] * 1000).toISOString()
           });
         }
@@ -687,13 +776,14 @@ export class Relay {
     const reuse = this.reusableEntries();
     const entries: BulletinEntry[] = [];
     const seen = new Set<string>();
+    const tier = this.tier();
     for (const [readerKey, expiry] of readers) {
       const rkt = await readerKeyThumbprint(readerKey);
       if (seen.has(rkt)) continue;
       seen.add(rkt);
       const expires = new Date(expiry).toISOString();
       const existing = reuse.get(rkt);
-      if (existing && Date.parse(existing.expires) === Date.parse(expires)) {
+      if (existing && existing.tier === tier && Date.parse(existing.expires) === Date.parse(expires)) {
         entries.push(existing);
         continue;
       }
@@ -701,11 +791,11 @@ export class Relay {
         blog: this.config.blog,
         rkt,
         period: this.bundle.period,
-        tier: 'member',
+        tier,
         expires
       };
       const wrapped = await wrapRingKey(this.bundle.ringKey, readerKey, header);
-      entries.push({ rkt, ...wrapped, tier: 'member', expires });
+      entries.push({ rkt, ...wrapped, tier, expires });
     }
     return entries;
   }
@@ -1147,6 +1237,8 @@ export class Relay {
       };
     }
     const payment = await this.pollPayments();
+    const giftGrants = await this.issueGiftGrants();
+    if (giftGrants) this.logger.info('Gift grants ready for the next bulletin.', { count: giftGrants });
     const issue = await this.issuePending();
     const now = this.clock.now();
     if (now - this.lastCleanupAt >= 60 * 60 * 1000) {
@@ -1207,6 +1299,7 @@ export class Relay {
       : [];
     const known = new Set<string>();
     const payments: VerifiedPayment[] = [];
+    const giftPayments: VerifiedPayment[] = [];
     const seenReaders = new Map<string, string>();
     for (const row of rows) {
       const index = Array.isArray(row) ? Number(row[0]) : NaN;
@@ -1217,17 +1310,38 @@ export class Relay {
       if (normalizeAccount(record.op[1].to) !== this.config.blog) continue;
       if (!parseVaultMemo(record.op[1].memo)) continue;
       const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
-      if (!payment.ok || payment.giftFor) continue;
+      if (!payment.ok) continue;
       if (!(await this.isConfirmed(payment))) continue;
       const expires = grantExpiry(payment, plan);
       if (!expires || Date.parse(expires) <= this.clock.now()) continue;
       // Dry run starts from the same cursor as a real cycle; skip anything the
-      // durable grants table already owns without loading all historical txids.
+      // durable grants or gift queue already owns without loading all history.
       if (this.db.hasTxid(payment.txid)) continue;
       known.add(payment.txid);
       payments.push(payment);
+      if (payment.giftFor) {
+        giftPayments.push(payment);
+        continue;
+      }
       const existing = seenReaders.get(payment.readerKey);
       if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(payment.readerKey, expires);
+    }
+
+    if (giftPayments.length) {
+      const giftAccounts = [...new Set(
+        giftPayments.map(payment => normalizeAccount(payment.giftFor)).filter(name => isHiveAccount(name))
+      )];
+      const devices = giftAccounts.length
+        ? await this.registeredDevices(giftAccounts)
+        : new Map<string, string[]>();
+      for (const payment of giftPayments) {
+        const expires = grantExpiry(payment, plan);
+        if (!expires) continue;
+        for (const key of devices.get(normalizeAccount(payment.giftFor)) || []) {
+          const existing = seenReaders.get(key);
+          if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(key, expires);
+        }
+      }
     }
 
     const entries = await this.buildReaderEntries(seenReaders);
