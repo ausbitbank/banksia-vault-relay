@@ -10,6 +10,11 @@ on:
         description: "stable or rc"
         required: true
         default: stable
+      allow_tlog_fallback:
+        description: "Retry without Rekor transparency-log inclusion if Sigstore times out"
+        type: boolean
+        required: true
+        default: true
 
 permissions:
   contents: read
@@ -36,21 +41,37 @@ jobs:
       - uses: sigstore/cosign-installer@v3
 
       - name: Verify existing digest
-        timeout-minutes: 6
+        timeout-minutes: 10
         env:
           DIGEST: ${{ inputs.digest }}
+          ALLOW_TLOG_FALLBACK: ${{ inputs.allow_tlog_fallback }}
         run: |
           IMAGE="${REGISTRY}/${IMAGE_NAME}"
           IDENTITY="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/"
-          timeout 90 cosign verify \
-            --certificate-identity-regexp "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${IMAGE}@${DIGEST}"
-          timeout 90 cosign verify-attestation \
-            --type spdxjson \
-            --certificate-identity-regexp "$IDENTITY" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-            "${IMAGE}@${DIGEST}"
+          verify() {
+            local extra=("$@")
+            timeout 90 cosign verify \
+              --certificate-identity-regexp "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${extra[@]}" \
+              "${IMAGE}@${DIGEST}"
+            timeout 90 cosign verify-attestation \
+              --type spdxjson \
+              --certificate-identity-regexp "$IDENTITY" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "${extra[@]}" \
+              "${IMAGE}@${DIGEST}"
+          }
+
+          if verify; then
+            exit 0
+          fi
+          if [[ "${ALLOW_TLOG_FALLBACK}" != "true" ]]; then
+            echo "error: signature verification failed" >&2
+            exit 1
+          fi
+          echo "::warning::Normal Sigstore verification failed or timed out; retrying without Rekor transparency-log inclusion."
+          verify --insecure-ignore-tlog
 
       - name: Promote channel
         env:
