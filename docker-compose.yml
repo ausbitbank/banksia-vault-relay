@@ -1,7 +1,9 @@
 services:
   relay:
     build: .
-    image: ghcr.io/ausbitbank/banksia-vault-relay:latest
+    # Track a moving release channel: latest/stable are stable releases only;
+    # rc follows pre-releases. Pin a version tag for a fully manual upgrade.
+    image: ghcr.io/ausbitbank/banksia-vault-relay:${RELAY_IMAGE_TAG:-latest}
     container_name: banksia-vault-relay
     restart: unless-stopped
     stop_grace_period: 40s
@@ -10,6 +12,9 @@ services:
     cap_drop: ["ALL"]
     security_opt:
       - no-new-privileges:true
+    labels:
+      # Opt-in auto-update sidecar (profile: auto-update) only touches this container.
+      com.centurylinklabs.watchtower.enable: "true"
     tmpfs:
       - /tmp:size=16m,noexec,nosuid,nodev
     volumes:
@@ -26,3 +31,26 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+  # Opt-in convenience updater. It pulls the channel tag and recreates only the
+  # labelled relay container when the image digest changes.
+  #
+  # Security trade-off: a writable Docker socket is root-equivalent on the host.
+  # Prefer scripts/auto-update.sh + the systemd timer when signature verification
+  # is required; see docs/OPERATIONS.md.
+  auto-update:
+    image: nickfedor/watchtower:1.24.2
+    container_name: banksia-vault-relay-updater
+    restart: unless-stopped
+    profiles: ["auto-update"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_POLL_INTERVAL: "${RELAY_UPDATE_INTERVAL:-900}"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_TIMEOUT: "40s"
+      WATCHTOWER_UPDATE_ON_START: "true"
+      WATCHTOWER_LOG_LEVEL: "info"
+    security_opt:
+      - no-new-privileges:true

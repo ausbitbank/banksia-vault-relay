@@ -118,6 +118,23 @@ sudo chown -R 10001:10001 data
 chmod 644 relay.config.json
 ```
 
+### Automatic updates (opt-in)
+
+`latest`/`stable` only move on non-prerelease tags; prerelease tags move `rc`.
+To let the node follow the stable channel:
+
+```bash
+cp .env.example .env
+# set RELAY_IMAGE_TAG=stable and COMPOSE_PROFILES=auto-update
+docker compose up -d
+```
+
+`stable` exists after the first non-prerelease release; until then use `latest`
+(also stable-only after channel promotion) or pin the current version tag. The
+Watchtower profile recreates only the relay when a new stable image appears.
+It requires a writable Docker socket. For signature-verified updates, use the
+host systemd timer in [`docs/OPERATIONS.md`](docs/OPERATIONS.md) instead.
+
 ## CLI
 
 | Command | Purpose |

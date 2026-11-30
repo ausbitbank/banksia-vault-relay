@@ -1,0 +1,13 @@
+[Unit]
+Description=Update the Banksia Vault relay container
+Documentation=https://github.com/ausbitbank/banksia-vault-relay/blob/main/docs/OPERATIONS.md
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Adjust to the directory containing docker-compose.yml and scripts/.
+WorkingDirectory=/opt/banksia-vault-relay
+ExecStart=/opt/banksia-vault-relay/scripts/auto-update.sh

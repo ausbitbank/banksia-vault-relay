@@ -246,10 +246,77 @@ run `doctor` before starting.
 
 ## Upgrades
 
-1. Stop the container.
-2. Run `relay backup --to <path>` or stop and copy the database.
-3. Build the new image and run `doctor`.
-4. Start. Old outbox rows are retried idempotently.
+### Release channels
+
+| Tag | Moves when |
+| --- | --- |
+| `latest`, `stable` | non-prerelease `v*` tags only; promoted after Cosign verification |
+| `rc` | every prerelease tag such as `v0.2.0-rc.15` |
+| `vX.Y.Z` | never; use it to pin a deployment or roll back |
+
+`latest` and `stable` point at the same signed digest for a stable release.
+Prerelease tags do not move `latest`/`stable`. Until the first stable release
+after channel promotion exists, `stable` may be absent; use `latest` or pin the
+current `vX.Y.Z` tag until then.
+
+### Automatic updates (Docker)
+
+Choose **one** mechanism.
+
+**Watchtower profile (simple, no signature check).** This uses the maintained
+`nickfedor/watchtower` fork, pinned in compose. Copy `.env.example` to
+`.env` (or add these keys to an existing `.env`), set
+`RELAY_IMAGE_TAG=stable` and `COMPOSE_PROFILES=auto-update`, then:
+
+```bash
+docker compose up -d
+```
+
+The sidecar checks every `RELAY_UPDATE_INTERVAL` seconds (default 900) and
+recreates only the labelled relay container when its image digest changes. It
+needs a writable Docker socket, which is root-equivalent on the host. It trusts
+the release workflow and registry; it does not run `cosign verify`. To disable
+it, stop the updater and remove `COMPOSE_PROFILES`:
+
+```bash
+docker stop banksia-vault-relay-updater
+docker rm banksia-vault-relay-updater
+```
+
+**Verified host timer (recommended).** The script pulls the configured channel,
+verifies the pulled image digest against the keyless Cosign release identity,
+recreates only the relay, and waits for health:
+
+```bash
+# install cosign: https://docs.sigstore.dev/cosign/installation/
+sudo cp deploy/systemd/banksia-vault-relay-update.* /etc/systemd/system/
+sudoedit /etc/systemd/system/banksia-vault-relay-update.service  # WorkingDirectory
+sudo systemctl daemon-reload
+sudo systemctl enable --now banksia-vault-relay-update.timer
+journalctl -u banksia-vault-relay-update.service -f
+```
+
+The systemd units run every 15 minutes after a 5-minute boot delay. If the GHCR
+package is private, give root Docker credentials (`sudo docker login ghcr.io`).
+The script expects a pulled registry image; set `RELAY_UPDATE_SKIP_VERIFY=1`
+only when another signature/authorisation check is in place. Disable with
+`sudo systemctl disable --now banksia-vault-relay-update.timer`. Do not enable
+Watchtower at the same time.
+
+Automatic updates apply a new image but do not roll back a bad release. If the
+health wait fails, pin the previous version:
+
+```bash
+# .env
+RELAY_IMAGE_TAG=v0.2.0
+docker compose up -d relay
+```
+
+### Manual upgrade
+
+1. Run `relay backup --to <path>` or stop and copy the database.
+2. Pull or build the new image and run `doctor`.
+3. Start. Old outbox rows are retried idempotently.
 
 ## Incident checklist
 

@@ -7,6 +7,7 @@ data/
 *.sqlite-shm
 .env
 .env.*
+!.env.example
 secrets.env
 relay-bundle*.json
 config.local.json

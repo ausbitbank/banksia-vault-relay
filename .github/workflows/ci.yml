@@ -24,6 +24,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - name: Validate compose profiles
+        run: |
+          mkdir -p data
+          printf 'RELAY_POSTING_WIF=test\nRELAY_ADMIN_TOKEN=test\n' > data/secrets.env
+          docker compose config >/dev/null
+          docker compose --profile auto-update config >/dev/null
+          rm -rf data
       - name: Dependency audit
         run: npm audit --audit-level=high
       - name: SBOM

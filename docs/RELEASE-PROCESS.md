@@ -21,11 +21,18 @@ git tag -a v0.2.0 -m "Banksia Vault relay v0.2.0"
 git push origin v0.2.0
 ```
 
-The `release` workflow builds `linux/amd64` + `linux/arm64`, pushes to GHCR,
-signs the digest keylessly with Cosign, attaches an SPDX SBOM attestation and
-publishes build provenance. Registry verification runs with a two-minute timeout
-so a flaky transparency-log/network call cannot hang the release indefinitely;
-the same commands can always be run manually.
+The `release` workflow builds `linux/amd64` + `linux/arm64`, pushes the immutable
+version tag to GHCR, signs the digest keylessly with Cosign, attaches an SPDX
+SBOM attestation and publishes build provenance. Registry verification runs with
+a two-minute timeout so a flaky transparency-log/network call cannot hang the
+release indefinitely; the same commands can always be run manually.
+
+Channel tags are promoted **only after verification**:
+
+- stable tag (`v0.2.0`): `latest` and `stable` point at the signed digest;
+- prerelease tag (`v0.2.0-rc.15`): `rc` moves, `latest`/`stable` stay put.
+
+This keeps operator auto-updates on stable releases by default.
 
 ## Verify
 
@@ -37,6 +44,11 @@ cosign verify --certificate-identity "$ID" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE@$DIGEST"
 cosign verify-attestation --type spdxjson --certificate-identity "$ID" \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com "$IMAGE@$DIGEST"
+# Channel tags resolve to the same signed digest:
+cosign verify --certificate-identity-regexp \
+  '^https://github.com/ausbitbank/banksia-vault-relay/.github/workflows/release.yml@refs/tags/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$IMAGE:stable"
 docker pull "$IMAGE@$DIGEST"
 docker run --rm --read-only --cap-drop ALL \
   --security-opt no-new-privileges "$IMAGE@$DIGEST" --version
