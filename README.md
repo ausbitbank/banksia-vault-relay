@@ -130,8 +130,9 @@ docker compose up -d
 ```
 
 `stable` exists after the first non-prerelease release; until then use `latest`
-(also stable-only after channel promotion) or pin the current version tag. The
-Watchtower profile recreates only the relay when a new stable image appears.
+(also stable-only after channel promotion) or pin the current version tag.
+Test nodes can set `RELAY_IMAGE_TAG=edge` to follow every successful `main`
+build. The Watchtower profile recreates only the relay when a new image appears.
 It requires a writable Docker socket. For signature-verified updates, use the
 host systemd timer in [`docs/OPERATIONS.md`](docs/OPERATIONS.md) instead.
 

@@ -10,6 +10,10 @@ import type { Logger } from './logger.js';
 import type { Relay, RelayStatus } from './relay.js';
 
 const VERSION = (() => {
+  // Edge images override this with the source commit; tagged images fall back
+  // to package.json.
+  const override = String(process.env.RELAY_VERSION || '').trim();
+  if (override) return override;
   try {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version?: string };
     return String(pkg.version || '0.0.0');

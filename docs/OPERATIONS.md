@@ -252,6 +252,7 @@ run `doctor` before starting.
 | --- | --- |
 | `latest`, `stable` | non-prerelease `v*` tags only; promoted after Cosign verification |
 | `rc` | every prerelease tag such as `v0.2.0-rc.15` |
+| `edge` | every successful push to `main`; amd64-only test build, signed by `edge.yml` |
 | `vX.Y.Z` | never; use it to pin a deployment or roll back |
 
 `latest` and `stable` point at the same signed digest for a stable release.
@@ -259,9 +260,15 @@ Prerelease tags do not move `latest`/`stable`. Until the first stable release
 after channel promotion exists, `stable` may be absent; use `latest` or pin the
 current `vX.Y.Z` tag until then.
 
+`edge` deliberately moves on every successful `main` build and is intended for
+test nodes, not production membership traffic. It is amd64-only, reports its
+source SHA in `/health`, and is signed by the `edge.yml` workflow.
+
 ### Automatic updates (Docker)
 
-Choose **one** mechanism.
+Choose **one** mechanism. A test node that should follow the newest `main` build
+sets `RELAY_IMAGE_TAG=edge`; the verified script also needs
+`RELAY_COSIGN_IDENTITY='^https://github\.com/ausbitbank/banksia-vault-relay/\.github/workflows/edge\.yml@refs/heads/main$'`.
 
 **Watchtower profile (simple, no signature check).** This uses the maintained
 `nickfedor/watchtower` fork, pinned in compose. Copy `.env.example` to

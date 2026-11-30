@@ -8,8 +8,10 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev
 
 FROM node:24.15.0-bookworm-slim AS runtime
+ARG RELAY_VERSION=""
 ENV NODE_ENV=production \
-    NODE_OPTIONS=--disable-warning=ExperimentalWarning
+    NODE_OPTIONS=--disable-warning=ExperimentalWarning \
+    RELAY_VERSION=${RELAY_VERSION}
 RUN groupadd --system --gid 10001 relay \
  && useradd --system --uid 10001 --gid relay --home-dir /app --shell /usr/sbin/nologin relay
 WORKDIR /app
