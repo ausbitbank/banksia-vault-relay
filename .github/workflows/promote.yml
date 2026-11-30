@@ -1,0 +1,76 @@
+name: promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      digest:
+        description: "Published image digest, e.g. sha256:..."
+        required: true
+      channel:
+        description: "stable or rc"
+        required: true
+        default: stable
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@v3
+
+      - name: Verify existing digest
+        timeout-minutes: 6
+        env:
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+          IDENTITY="^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/"
+          timeout 90 cosign verify \
+            --certificate-identity-regexp "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
+          timeout 90 cosign verify-attestation \
+            --type spdxjson \
+            --certificate-identity-regexp "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${IMAGE}@${DIGEST}"
+
+      - name: Promote channel
+        env:
+          DIGEST: ${{ inputs.digest }}
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+          DIGEST_REF="${IMAGE}@${DIGEST}"
+          case "${CHANNEL}" in
+            stable)
+              docker buildx imagetools create \
+                --tag "${IMAGE}:latest" \
+                --tag "${IMAGE}:stable" \
+                "${DIGEST_REF}"
+              ;;
+            rc)
+              docker buildx imagetools create --tag "${IMAGE}:rc" "${DIGEST_REF}"
+              ;;
+            *)
+              echo "unknown channel: ${CHANNEL}" >&2
+              exit 1
+              ;;
+          esac
