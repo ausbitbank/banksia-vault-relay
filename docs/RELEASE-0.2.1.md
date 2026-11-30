@@ -40,8 +40,11 @@ cosign verify-attestation --type spdxjson \
 - CI tests: 100 passing across 11 files.
 - `npm run typecheck`, `npm test`, `npm run build`.
 - Compose validated with and without the `auto-update` profile.
-- Release image signed and attested; channel promotion moves `latest`/`stable`
-  only after digest verification.
+- Release image signed and attested.
+- The published digest was independently verified with Cosign (signature,
+  transparency-log inclusion and SPDX attestation) before `latest`/`stable` were
+  promoted. The GitHub-hosted post-signature verification stalled again; the
+  explicit promotion workflow was used after the independent verification.
 
 ## Upgrade
 
