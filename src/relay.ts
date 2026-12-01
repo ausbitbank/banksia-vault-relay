@@ -34,6 +34,7 @@ import {
 import { openRelayBundle, zeroBundlePlaintext, type RelayBundlePlaintext } from './bundle.js';
 import { newestReplyBulletin, planRelayCleanup } from './cleanup.js';
 import { readerDevicesForAccount } from './devices.js';
+import { revokedAccountsForBlog } from './revocations.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
 import type { HiveAccount, HiveClient, HiveContent } from './hive.js';
@@ -148,6 +149,7 @@ export class Relay {
   private lastMetaPersist = new Map<string, number>();
   private productCache: ProductCache | null = null;
   private deviceCache = new Map<string, { expires: number; keys: string[] }>();
+  private revokedCache: { expires: number; accounts: Set<string> } = { expires: 0, accounts: new Set() };
   private relayPublicKey = '';
   private ringId = '';
   private stopped = true;
@@ -639,6 +641,21 @@ export class Relay {
     return Math.max(this.db.maxSeq(this.config.blog, period), onChain) + 1;
   }
 
+  /** Cached creator-signed revocation list. */
+  private async revokedAccounts (): Promise<Set<string>> {
+    const now = this.clock.now();
+    if (this.revokedCache.expires > now) return this.revokedCache.accounts;
+    try {
+      const account = await this.hive.getAccount(this.config.blog);
+      const list = revokedAccountsForBlog(account);
+      this.revokedCache = { expires: now + 60_000, accounts: new Set(list) };
+      return this.revokedCache.accounts;
+    } catch (error) {
+      this.recordError(error);
+      return this.revokedCache.accounts;
+    }
+  }
+
   /** Cached reader device keys for active subscriber accounts. */
   private async registeredDevices (accounts: string[], { force = false } = {}): Promise<Map<string, string[]>> {
     const now = this.clock.now();
@@ -695,11 +712,15 @@ export class Relay {
       pending.map(gift => normalizeAccount(gift.account)).filter(name => isHiveAccount(name))
     )];
     if (!accounts.length) return 0;
+    const revoked = await this.revokedAccounts();
+    const allowed = accounts.filter(account => !revoked.has(account));
+    if (!allowed.length) return 0;
     // Bypass the device cache: a recipient may have registered a key since the
     // last cycle, and the gift is waiting on exactly that signal.
-    const devices = await this.registeredDevices(accounts, { force: true });
+    const devices = await this.registeredDevices(allowed, { force: true });
     let issued = 0;
     for (const gift of pending) {
+      if (revoked.has(normalizeAccount(gift.account))) continue;
       const keys = devices.get(normalizeAccount(gift.account)) || [];
       if (!keys.length) continue;
       let payment: unknown = {};
@@ -804,10 +825,16 @@ export class Relay {
   private async buildEntries (nowMs = this.clock.now()): Promise<BulletinEntry[]> {
     const nowIso = new Date(nowMs).toISOString();
     const rows = this.db.activeReaderAccounts(this.config.blog, nowIso);
+    const revoked = await this.revokedAccounts();
     const readers = new Map<string, string>();
+    const revokedReaderKeys = new Set<string>();
     const accounts = [...new Set(rows.map(row => row.account).filter(Boolean))];
     const devices = accounts.length ? await this.registeredDevices(accounts) : new Map<string, string[]>();
     for (const row of rows) {
+      if (revoked.has(normalizeAccount(row.account))) {
+        revokedReaderKeys.add(row.reader_key);
+        continue;
+      }
       if (!readers.has(row.reader_key) || Date.parse(row.expires) > Date.parse(readers.get(row.reader_key)!)) {
         readers.set(row.reader_key, row.expires);
       }
@@ -818,8 +845,10 @@ export class Relay {
       }
     }
     // Older databases may not have an account column populated yet; keep the
-    // primary payment keys so upgrading never drops a subscriber.
+    // primary payment keys so upgrading never drops a subscriber. Keys that a
+    // revoked account still owns are dropped first.
     for (const row of this.db.activeReaders(this.config.blog, nowIso)) {
+      if (revokedReaderKeys.has(row.reader_key)) continue;
       if (!readers.has(row.reader_key)) readers.set(row.reader_key, row.expires);
     }
     return this.buildReaderEntries(readers);

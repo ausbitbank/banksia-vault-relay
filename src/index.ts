@@ -6,6 +6,7 @@ export * from './bulletin.js';
 export * from './cleanup.js';
 export * from './payments.js';
 export * from './devices.js';
+export * from './revocations.js';
 export * from './config.js';
 export * from './logger.js';
 export * from './hive.js';

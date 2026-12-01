@@ -699,6 +699,36 @@ describe('mocked Hive integration', () => {
     expect(manifest.entries.map((entry: { rkt: string }) => entry.rkt).sort()).toEqual(rkts.sort());
   });
 
+  it('omits creator-revoked accounts from the next bulletin', async () => {
+    const { relay, hive, db, fixture } = await setup();
+    const carol = await makeReaderKeyPair();
+    const period = new Date().toISOString().slice(0, 7);
+    db.insertGrant({
+      txid: 'd'.repeat(40),
+      blog: BLOG,
+      account: 'carol',
+      readerKey: carol.publicKey,
+      sub: 'revocation-test-1',
+      period,
+      expires: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+      payment: {}
+    });
+    const creator = accountWithMetadata(BLOG, fixture.creatorPublicKey, fixture.cert);
+    const metadata = JSON.parse(String(creator.posting_json_metadata));
+    metadata['banksia.io'].blog.vault.revoked = ['bob'];
+    creator.posting_json_metadata = JSON.stringify(metadata);
+    hive.accounts.set(BLOG, creator);
+
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+    const manifest = JSON.parse(String(
+      hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata
+    )).banksia_vault_bulletin;
+    expect(manifest.entries).toHaveLength(1);
+    const { readerKeyThumbprint } = await import('../src/index.js');
+    expect(manifest.entries[0].rkt).toBe(await readerKeyThumbprint(carol.publicKey));
+  });
+
   it('publishes a signed manifest with parts when the entry list is large', async () => {
     const { relay, db, hive } = await setup();
     // Add four more readers so the configured 2-entry cap forces parts.

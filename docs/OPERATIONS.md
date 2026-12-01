@@ -176,6 +176,20 @@ Registered reader devices are read in batches from
 subscriber accounts and cached for five minutes. A payment's memo reader key is
 always included even when no registry entry exists.
 
+## Creator revocation list
+
+The creator can revoke a member from the Banksia dashboard. The app writes the
+account into the public, creator-signed
+`posting_json_metadata["banksia.io"].blog.vault.revoked` array and queues a new
+bulletin without that member's keys.
+
+The relay reads this list (cached for 60 seconds) before every issuance. It
+omits revoked accounts and every reader key registered for them, and it also
+skips a revoked gift recipient. The list is public metadata, contains no key
+material, and is capped at 30 accounts by the app to fit the vault object's
+1,200-byte budget. The relay accepts up to 1,000 entries for forward
+compatibility if a signed comment-based list replaces it.
+
 ## Outbox and crash recovery
 
 1. Verified payment → `grants` row (`pending`) in SQLite. `txid` is the primary
