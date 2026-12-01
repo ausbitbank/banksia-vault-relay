@@ -32,6 +32,7 @@ const bytes = plan.shards.reduce((sum, shard) => sum + JSON.stringify({
 console.log(JSON.stringify({
   entries: entries.length,
   shardCount,
+  shardAlg: plan.shardAlg,
   shards: plan.shards.length,
   changed: plan.shards.filter(shard => shard.changed).length,
   planMs: Number(planMs.toFixed(1)),

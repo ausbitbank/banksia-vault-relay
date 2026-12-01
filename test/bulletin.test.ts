@@ -1,12 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  BULLETIN_SHARD_ALG_LEGACY,
+  BULLETIN_SHARD_ALG_WIDE,
   buildRelayBulletinBundle,
+  buildRelayShardedBulletin,
   bulletinPermlink,
   compactShardEntry,
   expandShardEntry,
   mergeVerifiedParts,
+  planShardUpdates,
+  shardCountForEntries,
+  shardIndexForRkt,
   verifyRelayBulletin,
-  type BulletinEntry
+  type BulletinEntry,
+  type ShardDescriptor,
+  type ShardTuple
 } from '../src/bulletin.js';
 import {
   base64UrlEncode,
@@ -49,6 +57,88 @@ describe('v2 shard entry tiers', () => {
     expect(tuple?.[5]).toBe('patron');
     expect(expandShardEntry(tuple)).toMatchObject({ tier: 'patron' });
     expect(expandShardEntry(tuple?.slice(0, 5))).toMatchObject({ tier: 'member' });
+  });
+});
+
+describe('v2 shard scaling', () => {
+  function syntheticTuples (count: number): ShardTuple[] {
+    return Array.from({ length: count }, (_, i) => {
+      const bytes = Uint8Array.from([
+        i & 0xff,
+        (i >> 16) & 0xff,
+        (i >> 8) & 0xff,
+        i & 0xff,
+        0, 0, 0, 0
+      ]);
+      return [base64UrlEncode(bytes), 'A'.repeat(87), 'A'.repeat(16), 'A'.repeat(64), 1_790_000_000];
+    });
+  }
+
+  it('plots readers across every shard above 256', () => {
+    const rkts = Array.from({ length: 4096 }, (_, i) => [
+      i & 0xff,
+      (i >> 16) & 0xff,
+      (i >> 8) & 0xff,
+      i & 0xff,
+      0, 0, 0, 0
+    ].map(byte => byte.toString(16).padStart(2, '0')).join(''));
+    expect(new Set(rkts.map(rkt => shardIndexForRkt(rkt, 512, BULLETIN_SHARD_ALG_LEGACY))).size).toBe(256);
+    expect(new Set(rkts.map(rkt => shardIndexForRkt(rkt, 512, BULLETIN_SHARD_ALG_WIDE))).size).toBe(512);
+  });
+
+  it('caps planning at 512 shards and keeps every shard inside the budget', async () => {
+    expect(shardCountForEntries(102_400)).toBe(512);
+    expect(shardCountForEntries(300_000)).toBe(512);
+
+    const plan = await planShardUpdates({
+      blog: BLOG,
+      period: '2026-11',
+      shardCount: 512,
+      entries: syntheticTuples(60_000)
+    });
+    expect(plan.shardAlg).toBe(BULLETIN_SHARD_ALG_WIDE);
+    expect(plan.shards).toHaveLength(512);
+    expect(Math.max(...plan.shards.map(shard => shard.entries.length))).toBeLessThanOrEqual(200);
+    for (const shard of plan.shards) {
+      const bytes = Buffer.byteLength(JSON.stringify({
+        app: 'banksia.io',
+        banksia_vault_shard: shard.object
+      }));
+      expect(bytes).toBeLessThan(60_000);
+    }
+  });
+
+  it('signs and verifies a 512-shard wide-index manifest', async () => {
+    const fixture = await makeCertificate();
+    const period = '2026-11';
+    const descriptors = Array.from({ length: 512 }, (_, i) => [i, 1, 'A'.repeat(43)] as ShardDescriptor);
+    const manifest = await buildRelayShardedBulletin({
+      blog: BLOG,
+      period,
+      seq: 1,
+      keyring: { [period]: base64UrlEncode(randomBytes(32)) },
+      ringKey: base64UrlEncode(randomBytes(32)),
+      shardCount: 512,
+      descriptors,
+      shardAlg: BULLETIN_SHARD_ALG_WIDE,
+      signer: RELAY,
+      certificate: fixture.cert,
+      issued: '2026-11-28T12:00:00Z',
+      sign: payload => signPostingPayload(payload, fixture.relayWif)
+    });
+    expect(manifest.shardAlg).toBe(BULLETIN_SHARD_ALG_WIDE);
+    expect(Buffer.byteLength(JSON.stringify({
+      app: 'banksia.io',
+      banksia_vault_bulletin: manifest
+    }))).toBeLessThan(60_000);
+
+    const verified = await verifyRelayBulletin(manifest, {
+      certificate: fixture.cert,
+      certHash: fixture.certHash,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey
+    });
+    expect(verified.ok).toBe(true);
   });
 });
 

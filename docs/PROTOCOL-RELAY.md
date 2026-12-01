@@ -114,8 +114,13 @@ The relay implements the v2 sharded-bulletin extension. Above
 `bulletin.shardThreshold` entries (default 300), or once the latest bulletin for
 the period is already `v: 2`, the relay publishes a sharded manifest:
 
-- `v: 2`, no `entries`, `shardCount` is a power of two from 8 to 1024, and
+- `v: 2`, no `entries`, `shardCount` is a power of two from 8 to 512, and
   `shards` is `[index, revision, sha256Base64Url(canonicalJson(shard))]`.
+  Verifiers still accept legacy manifests with up to 1024 shards.
+- `shardAlg: 2` is present when `shardCount` is above 256. It plots a reader
+  from the first 32 bits of the thumbprint so every shard is reachable; absent
+  `shardAlg` means the legacy first-byte plot. The field is covered by the
+  manifest signature.
 - The signature prefix is `banksia.vault.bulletin.v2|`; the keyring hash and all
   descriptors are covered.
 - Shard comments are authored by the relay account, parented under the creator's

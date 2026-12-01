@@ -171,6 +171,13 @@ relay publishes a signed v2 sharded manifest. Unchanged shards keep their
 revision and are not re-broadcast. Set `bulletin.v2: false` to force v1 parts
 when the reader population has not adopted v2.
 
+Shard count is capped at 512. Above 256 shards the manifest carries
+`shardAlg: 2` and readers are plotted from 32 bits of the thumbprint; legacy
+manifests keep the first-byte plot. With 200 grants per shard this covers about
+100,000 members at target density and ~140,000 before a shard reaches the 60 KB
+comment limit. A 512-shard manifest with a long archive keyring stays around
+34 KB, so the signed manifest is not the bottleneck.
+
 Registered reader devices are read in batches from
 `posting_json_metadata["banksia.io"].reader.devices["<blog>"]` for active
 subscriber accounts and cached for five minutes. A payment's memo reader key is

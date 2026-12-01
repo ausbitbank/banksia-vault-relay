@@ -27,8 +27,14 @@ export const BULLETIN_V2_VERSION = 2;
 export const BULLETIN_SIG_PREFIX_V2 = 'banksia.vault.bulletin.v2';
 export const BULLETIN_SHARD_TARGET = 200;
 export const BULLETIN_SHARD_MIN = 8;
-export const BULLETIN_SHARD_MAX = 1024;
-export const BULLETIN_SHARD_COUNTS = Object.freeze([8, 16, 32, 64, 128, 256, 512, 1024]);
+// 512 shards keeps the signed manifest and every shard inside the 60 KB
+// comment budget. Legacy manifests may still use up to 1024.
+export const BULLETIN_SHARD_MAX = 512;
+export const BULLETIN_SHARD_COUNTS = Object.freeze([8, 16, 32, 64, 128, 256, 512]);
+export const BULLETIN_SHARD_ALG_LEGACY = 1;
+export const BULLETIN_SHARD_ALG_WIDE = 2;
+export const BULLETIN_SHARD_ALG_WIDE_FROM = 256;
+const BULLETIN_VERIFY_SHARD_COUNTS = new Set([...BULLETIN_SHARD_COUNTS, 1024]);
 
 const PERIOD_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
@@ -57,6 +63,7 @@ export interface RelayBulletin {
   parts?: Array<{ permlink: string; hash: string; entries?: number }>;
   ringId?: string;
   shardCount?: number;
+  shardAlg?: 1 | 2;
   shards?: ShardDescriptor[];
   claims?: unknown[];
   signer: string;
@@ -155,11 +162,21 @@ export function epochExpires (epoch: unknown): string {
   return Number.isInteger(value) && value > 0 ? new Date(value * 1000).toISOString() : '';
 }
 
-/** The shard a reader thumbprint belongs to: first rkt byte modulo shardCount. */
-export function shardIndexForRkt (rkt: string, shardCount: number): number {
+/**
+ * The shard a reader thumbprint belongs to.
+ *
+ * `shardAlg` 2 reads the first 32 bits so shard counts above 256 are fully
+ * addressable. Legacy manifests (no `shardAlg`) use the first byte.
+ */
+export function shardIndexForRkt (
+  rkt: string,
+  shardCount: number,
+  shardAlg: number = BULLETIN_SHARD_ALG_LEGACY
+): number {
   const count = Math.trunc(Number(shardCount));
   if (!Number.isInteger(count) || count < 1) return -1;
-  const first = Number.parseInt(String(rkt || '').slice(0, 2), 16);
+  const width = Number(shardAlg) === BULLETIN_SHARD_ALG_WIDE ? 8 : 2;
+  const first = Number.parseInt(String(rkt || '').slice(0, width), 16);
   return Number.isFinite(first) ? first % count : -1;
 }
 
@@ -249,11 +266,16 @@ export async function planShardUpdates (input: {
   shardCount: number;
   entries: Array<BulletinEntry | ShardTuple>;
   existingShards?: Array<{ index: number; rev: number; hash: string; entries: ShardTuple[] }>;
-}): Promise<{ shards: PlannedShard[]; descriptors: ShardDescriptor[] }> {
+  shardAlg?: number;
+}): Promise<{ shards: PlannedShard[]; descriptors: ShardDescriptor[]; shardAlg: number }> {
   const count = Math.trunc(Number(input.shardCount));
   if (!BULLETIN_SHARD_COUNTS.includes(count)) {
-    throw new Error('The shard count must be a power of two between 8 and 1024.');
+    throw new Error('The shard count must be a power of two between 8 and 512.');
   }
+  const wide = input.shardAlg === undefined
+    ? count > BULLETIN_SHARD_ALG_WIDE_FROM
+    : Number(input.shardAlg) === BULLETIN_SHARD_ALG_WIDE;
+  const shardAlg = wide ? BULLETIN_SHARD_ALG_WIDE : BULLETIN_SHARD_ALG_LEGACY;
   const existingByIndex = new Map<number, { index: number; rev: number; hash: string; entries: ShardTuple[] }>();
   for (const existing of input.existingShards || []) {
     if (!existing || !Number.isInteger(existing.index) || existing.index < 0) continue;
@@ -268,7 +290,7 @@ export async function planShardUpdates (input: {
     if (!tuple) throw new Error('A compact shard entry could not be built.');
     const rkt = expandRkt(tuple[0]);
     if (!rkt) throw new Error('A shard entry has an invalid reader thumbprint.');
-    const index = shardIndexForRkt(rkt, count);
+    const index = shardIndexForRkt(rkt, count, shardAlg);
     if (index < 0) throw new Error('A reader key could not be assigned to a shard.');
     const list = grouped.get(index) || [];
     list.push(tuple);
@@ -309,7 +331,7 @@ export async function planShardUpdates (input: {
       changed: true
     });
   }
-  return { shards, descriptors };
+  return { shards, descriptors, shardAlg };
 }
 
 /** Parse a `banksia_vault_shard` comment body. */
@@ -488,6 +510,7 @@ export interface BuildShardedBulletinOptions {
   signer: string;
   certificate: RelayCertificate;
   issued?: string;
+  shardAlg?: number;
   ringId?: string;
   sign: (payload: string) => Promise<string>;
 }
@@ -499,8 +522,11 @@ export async function buildRelayShardedBulletin (options: BuildShardedBulletinOp
   if (!PERIOD_RE.test(options.period)) throw new Error('The bulletin period must be YYYY-MM.');
   if (!Number.isInteger(options.seq) || options.seq < 1) throw new Error('The bulletin sequence must be positive.');
   if (!BULLETIN_SHARD_COUNTS.includes(options.shardCount)) {
-    throw new Error('The shard count must be a power of two between 8 and 1024.');
+    throw new Error('The shard count must be a power of two between 8 and 512.');
   }
+  const alg = options.shardAlg === undefined
+    ? (options.shardCount > BULLETIN_SHARD_ALG_WIDE_FROM ? BULLETIN_SHARD_ALG_WIDE : BULLETIN_SHARD_ALG_LEGACY)
+    : (Number(options.shardAlg) === BULLETIN_SHARD_ALG_WIDE ? BULLETIN_SHARD_ALG_WIDE : BULLETIN_SHARD_ALG_LEGACY);
   const signer = String(options.signer || '').toLowerCase();
   if (!HIVE_ACCOUNT_RE.test(signer)) throw new Error('A valid relay account is required.');
   if (!isPlainObject(options.keyring)) throw new Error('The keyring must be an object.');
@@ -527,6 +553,7 @@ export async function buildRelayShardedBulletin (options: BuildShardedBulletinOp
     keyring: { ...(sealed.comp ? { comp: sealed.comp } : {}), iv: sealed.iv, ct: sealed.ct },
     shardCount: options.shardCount,
     shards: descriptors,
+    ...(alg === BULLETIN_SHARD_ALG_WIDE ? { shardAlg: BULLETIN_SHARD_ALG_WIDE } : {}),
     signer,
     delegation,
     ...(options.ringId ? { ringId: options.ringId } : {})
@@ -558,8 +585,11 @@ export async function verifyRelayBulletin (
     return { ok: false, reason: 'bulletin' };
   }
   if (bulletin.v === 2) {
+    if (bulletin.shardAlg !== undefined && bulletin.shardAlg !== 1 && bulletin.shardAlg !== 2) {
+      return { ok: false, reason: 'bulletin' };
+    }
     const shardCount = Number(bulletin.shardCount);
-    if (!Number.isInteger(shardCount) || !BULLETIN_SHARD_COUNTS.includes(shardCount)) {
+    if (!Number.isInteger(shardCount) || !BULLETIN_VERIFY_SHARD_COUNTS.has(shardCount)) {
       return { ok: false, reason: 'bulletin' };
     }
     if (!Array.isArray(bulletin.shards) || bulletin.shards.length === 0) return { ok: false, reason: 'bulletin' };

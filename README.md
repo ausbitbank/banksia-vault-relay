@@ -181,7 +181,8 @@ operator-triggered pass.
    same deterministic permlinks.
 9. Use v2 sharded bulletins above the configured threshold (default 300 entries)
    or after a blog has adopted v2. Unchanged shards keep their revision/hash;
-   only changed shards are republished.
+   only changed shards are republished. Shard count is capped at 512; above
+   256 shards the manifest sets `shardAlg: 2` so every shard is reachable.
 10. Mark grants only after every outbox item is on chain.
 11. Re-check the certificate every 60 s and before every issuance; revocation
     stops new grants immediately.
