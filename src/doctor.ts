@@ -135,6 +135,7 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
   }
 
   let bundleOk = false;
+  let bundlePlaintext: Awaited<ReturnType<typeof openRelayBundle>>['plaintext'] | null = null;
   try {
     const text = readFileSync(options.config.bundleFile, 'utf8');
     const opened = await openRelayBundle(text, options.secrets.bundlePassphrase, {
@@ -142,8 +143,9 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
       relayAccount: options.config.relayAccount
     });
     bundleOk = true;
+    bundlePlaintext = opened.plaintext;
     const current = new Date().toISOString().slice(0, 7);
-    add('relay-bundle', true, `decrypts for @${opened.bundle.blog}/${opened.bundle.relay_account}, period ${opened.plaintext.period}`);
+    add('relay-bundle', true, `decrypts for @${opened.bundle.blog}/${opened.bundle.relay_account}, period ${opened.plaintext.period}, ${Object.keys(opened.plaintext.tierKeys || {}).length} named tier(s)`);
     const bundleCurrent = opened.plaintext.period === current;
     const staleAllowed = options.config.bulletin.allowStaleBundle;
     add('bundle-period', bundleCurrent || staleAllowed,
@@ -158,6 +160,7 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
 
   let productOk = false;
   let productContainer = options.config.container;
+  let productTier = 'member';
   try {
     const [author, permlink] = options.config.product.split('/');
     const post = await options.hive.getContent(author!, permlink!);
@@ -167,13 +170,26 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
     } else {
       productOk = true;
       productContainer = parsed.plan.container;
-      add('product-post', true, `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments`);
+      productTier = parsed.plan.tier || parsed.plan.plan || 'member';
+      add('product-post', true, `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments, tier ${productTier}`);
       if (parsed.plan.container !== options.config.container) {
         add('container-config', true, `product uses ${parsed.plan.container}; relay config says ${options.config.container}`, true);
       }
     }
   } catch (error) {
     add('product-post', false, safeDetail(error));
+  }
+
+  if (bundleOk && productOk) {
+    const hasTier = productTier === 'member' || Boolean(bundlePlaintext?.tierKeys?.[productTier]);
+    add('bundle-tier', hasTier, hasTier
+      ? `bundle provides the product tier ${productTier}`
+      : `bundle has no tierKeys.${productTier}; export a bundle that includes the product tier`);
+    const unused = Object.keys(bundlePlaintext?.tierKeys || {}).filter(tier => tier !== productTier);
+    if (unused.length) {
+      add('bundle-tiers', true,
+        `bundle also exports ${unused.join(', ')}; this relay issues only ${productTier}, so those tiers keep no entries here`, true);
+    }
   }
 
   try {

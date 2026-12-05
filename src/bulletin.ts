@@ -39,6 +39,7 @@ const BULLETIN_VERIFY_SHARD_COUNTS = new Set([...BULLETIN_SHARD_COUNTS, 1024]);
 const PERIOD_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/;
 const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
 const RKT_RE = /^[0-9a-f]{16}$/;
+const TIER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 
 export interface BulletinEntry extends WrappedRingKey {
   rkt: string;
@@ -52,13 +53,27 @@ export interface BulletinDelegation {
   delegate: string;
 }
 
+export interface SealedKeyring {
+  alg?: typeof VAULT_ALG;
+  comp?: typeof COMPRESSION_GZIP;
+  iv: string;
+  ct: string;
+}
+
+export interface TierKeySetInput {
+  keyring: Record<string, string>;
+  ringKey: string;
+}
+
 export interface RelayBulletin {
   v: 1 | 2;
   blog: string;
   period: string;
   seq: number;
   issued: string;
-  keyring: { alg?: typeof VAULT_ALG; comp?: typeof COMPRESSION_GZIP; iv: string; ct: string };
+  keyring: SealedKeyring;
+  /** Sealed keyrings for named tiers; the member keyring stays in `keyring`. */
+  tierKeyrings?: Record<string, SealedKeyring>;
   entries?: BulletinEntry[];
   parts?: Array<{ permlink: string; hash: string; entries?: number }>;
   ringId?: string;
@@ -374,12 +389,42 @@ function byteLength (value: unknown): number {
   return new TextEncoder().encode(JSON.stringify(value)).length;
 }
 
+/**
+ * Seal every named-tier keyring with its own ring key. The member keyring is
+ * sealed separately into `keyring`; `tier` binds each blob so it cannot be
+ * moved to another tier or the member slot.
+ */
+async function sealTierKeyrings (
+  tierKeyrings: Record<string, TierKeySetInput> | undefined,
+  context: { blog: string; period: string; compact: boolean }
+): Promise<Record<string, SealedKeyring> | undefined> {
+  if (!tierKeyrings) return undefined;
+  if (!isPlainObject(tierKeyrings)) throw new Error('The tier keyrings must be an object.');
+  const out: Record<string, SealedKeyring> = {};
+  for (const [tier, set] of Object.entries(tierKeyrings)) {
+    if (tier === 'member' || !TIER_RE.test(tier)) throw new Error('A tier keyring has an invalid tier id.');
+    if (!isPlainObject(set) || !isPlainObject(set.keyring) || typeof set.ringKey !== 'string' || !set.ringKey) {
+      throw new Error('A tier keyring is missing its keyring or ring key.');
+    }
+    const sealed = await sealKeyring(set.keyring, set.ringKey, {
+      blog: context.blog,
+      period: context.period,
+      tier
+    });
+    out[tier] = context.compact
+      ? { ...(sealed.comp ? { comp: sealed.comp } : {}), iv: sealed.iv, ct: sealed.ct }
+      : sealed;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export interface BuildBulletinOptions {
   blog: string;
   period: string;
   seq: number;
   keyring: Record<string, string>;
   ringKey: string;
+  tierKeyrings?: Record<string, TierKeySetInput>;
   entries: BulletinEntry[];
   signer: string;
   certificate: RelayCertificate;
@@ -410,6 +455,7 @@ export async function buildRelayBulletinBundle (options: BuildBulletinOptions): 
     delegate: options.certificate.delegate
   };
   const sealed = await sealKeyring(options.keyring, options.ringKey, { blog, period: options.period });
+  const sealedTiers = await sealTierKeyrings(options.tierKeyrings, { blog, period: options.period, compact: false });
   const entries = Array.isArray(options.entries) ? options.entries : [];
   const issued = options.issued ?? new Date().toISOString();
   const maxEntries = options.maxEntries ?? BULLETIN_MAX_ENTRIES;
@@ -440,7 +486,9 @@ export async function buildRelayBulletinBundle (options: BuildBulletinOptions): 
     app: 'banksia.io',
     banksia_vault_bulletin: {
       v: 1, blog, period: options.period, seq: options.seq, issued,
-      keyring: sealed, entries, claims: [], signer, delegation,
+      keyring: sealed,
+      ...(sealedTiers ? { tierKeyrings: sealedTiers } : {}),
+      entries, claims: [], signer, delegation,
       ...(options.ringId ? { ringId: options.ringId } : {})
     }
   };
@@ -452,6 +500,7 @@ export async function buildRelayBulletinBundle (options: BuildBulletinOptions): 
       seq: options.seq,
       issued,
       keyring: sealed,
+      ...(sealedTiers ? { tierKeyrings: sealedTiers } : {}),
       entries,
       claims: [],
       signer,
@@ -488,6 +537,7 @@ export async function buildRelayBulletinBundle (options: BuildBulletinOptions): 
     seq: options.seq,
     issued,
     keyring: sealed,
+    ...(sealedTiers ? { tierKeyrings: sealedTiers } : {}),
     entries: [],
     parts: parts.map(({ permlink, hash, entries: count }) => ({ permlink, hash, entries: count })),
     claims: [],
@@ -505,6 +555,7 @@ export interface BuildShardedBulletinOptions {
   seq: number;
   keyring: Record<string, string>;
   ringKey: string;
+  tierKeyrings?: Record<string, TierKeySetInput>;
   shardCount: number;
   descriptors: ShardDescriptor[];
   signer: string;
@@ -539,6 +590,7 @@ export async function buildRelayShardedBulletin (options: BuildShardedBulletinOp
     return [index, rev, hash] as ShardDescriptor;
   });
   const sealed = await sealKeyring(options.keyring, options.ringKey, { blog, period: options.period });
+  const sealedTiers = await sealTierKeyrings(options.tierKeyrings, { blog, period: options.period, compact: true });
   const delegation: BulletinDelegation = {
     certHash: await certificateHash(options.certificate),
     delegate_account: options.certificate.delegate_account,
@@ -551,6 +603,7 @@ export async function buildRelayShardedBulletin (options: BuildShardedBulletinOp
     seq: options.seq,
     issued: options.issued ?? new Date().toISOString(),
     keyring: { ...(sealed.comp ? { comp: sealed.comp } : {}), iv: sealed.iv, ct: sealed.ct },
+    ...(sealedTiers ? { tierKeyrings: sealedTiers } : {}),
     shardCount: options.shardCount,
     shards: descriptors,
     ...(alg === BULLETIN_SHARD_ALG_WIDE ? { shardAlg: BULLETIN_SHARD_ALG_WIDE } : {}),
@@ -583,6 +636,16 @@ export async function verifyRelayBulletin (
   if (!Number.isInteger(bulletin.seq) || bulletin.seq < 1) return { ok: false, reason: 'bulletin' };
   if (!isPlainObject(bulletin.keyring) || typeof bulletin.keyring.iv !== 'string' || typeof bulletin.keyring.ct !== 'string') {
     return { ok: false, reason: 'bulletin' };
+  }
+  if (bulletin.tierKeyrings !== undefined) {
+    if (!isPlainObject(bulletin.tierKeyrings)) return { ok: false, reason: 'bulletin' };
+    for (const [tier, sealed] of Object.entries(bulletin.tierKeyrings)) {
+      if (tier === 'member' || !TIER_RE.test(tier)) return { ok: false, reason: 'bulletin' };
+      if (!isPlainObject(sealed)) return { ok: false, reason: 'bulletin' };
+      if (sealed.alg !== undefined && sealed.alg !== VAULT_ALG) return { ok: false, reason: 'bulletin' };
+      if (sealed.comp !== undefined && sealed.comp !== COMPRESSION_GZIP) return { ok: false, reason: 'bulletin' };
+      if (typeof sealed.iv !== 'string' || typeof sealed.ct !== 'string') return { ok: false, reason: 'bulletin' };
+    }
   }
   if (bulletin.v === 2) {
     if (bulletin.shardAlg !== undefined && bulletin.shardAlg !== 1 && bulletin.shardAlg !== 2) {

@@ -36,12 +36,20 @@ immediate for readers and the relay stops at its next certificate check.
 ## Bundle export
 
 With the vault unlocked, the dashboard calls `createRelayBundle` with the
-current `keyring`, `ringKey`, `ringKid`, `period` and `ringId`, plus an
-operator-chosen 12+ character passphrase. It downloads
-`banksia-relay-<blog>-<period>.json`. `ringId` lets the relay reuse existing
-wrapped entries and shard revisions when issuers switch; the relay falls back to
-a hash of `ringKey` for older bundles. The passphrase is never included and is
-not stored.
+current `keyring`, `ringKey`, `ringKid`, `period` and `ringId`, the vault's
+optional `tierKeys`, plus an operator-chosen 12+ character passphrase. It
+downloads `banksia-relay-<blog>-<period>.json`. `ringId` lets the relay reuse
+existing wrapped entries and shard revisions when issuers switch; the relay
+falls back to a hash of `ringKey` for older bundles. The passphrase is never
+included and is not stored.
+
+`tierKeys` carries the creator vault's named tiers as
+`{ kid, keyring, ringKid, ringKey, ringId? }`; `member` stays in the top-level
+fields. The relay seals the member keyring as `keyring` and each named tier as
+`tierKeyrings[tier]` with AAD `banksia.vault.keyring.v1|<blog>|<period>|<tier>`.
+It wraps grants for the product's declared tier with that tier's ring key and
+fails closed when the bundle lacks it. A bundle without `tierKeys` remains a
+single-tier (member) bundle.
 
 The bundle envelope and the sealed keyring may include `comp: "gzip"`. Both the
 website and the relay gzip before AES-GCM, write `comp` only when it is strictly

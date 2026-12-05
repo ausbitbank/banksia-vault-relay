@@ -27,6 +27,7 @@ export const RELAY_BUNDLE_TYPE = 'banksia.vault.relay@1';
 export const RELAY_BUNDLE_VERSION = 1;
 
 const PERIOD_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/;
+const TIER_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const AES_KEY_BYTES = 32;
 
 export interface RelayBundle extends PassphraseEnvelope {
@@ -34,6 +35,16 @@ export interface RelayBundle extends PassphraseEnvelope {
   type: typeof RELAY_BUNDLE_TYPE;
   blog: string;
   relay_account: string;
+}
+
+export interface RelayTierKeySet {
+  /** Current content-key period for this tier. */
+  kid: string;
+  keyring: Record<string, string>;
+  ringKid: string;
+  ringKey: string;
+  /** Optional opaque ring identifier for this tier. */
+  ringId?: string;
 }
 
 export interface RelayBundlePlaintext {
@@ -44,6 +55,12 @@ export interface RelayBundlePlaintext {
   createdAt: string;
   /** Optional opaque ring identifier, matching the dashboard's vault.ringId. */
   ringId?: string;
+  /**
+   * Optional named-tier key sets from the creator vault. `member` stays in the
+   * top-level fields; every other tier is sealed into `tierKeyrings` and the
+   * relay wraps the product's tier with the matching ring key.
+   */
+  tierKeys?: Record<string, RelayTierKeySet>;
 }
 
 export function relayBundleAad (blog: string, relayAccount: string): string {
@@ -59,14 +76,54 @@ function isRawKey (value: unknown): value is string {
   }
 }
 
+function validateKeyring (keyring: Record<string, string>, label: string): void {
+  for (const [kid, key] of Object.entries(keyring)) {
+    if (!PERIOD_RE.test(kid)) throw new Error(`The ${label} contains an invalid period.`);
+    if (!isRawKey(key)) throw new Error(`The ${label} contains an invalid content key.`);
+  }
+}
+
+function validateTierKeys (value: unknown): Record<string, RelayTierKeySet> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!isPlainObject(value)) throw new Error('The relay bundle tierKeys must be an object.');
+  const out: Record<string, RelayTierKeySet> = {};
+  for (const [tier, raw] of Object.entries(value)) {
+    if (tier === 'member' || !TIER_RE.test(tier)) {
+      throw new Error('The relay bundle tierKeys contains an invalid tier id.');
+    }
+    if (!isPlainObject(raw)) throw new Error(`The relay bundle tierKeys[${tier}] must be an object.`);
+    const kid = raw.kid;
+    const ringKid = raw.ringKid;
+    const ringKey = raw.ringKey;
+    const keyring = raw.keyring;
+    if (typeof kid !== 'string' || !PERIOD_RE.test(kid)) {
+      throw new Error(`The relay bundle tierKeys[${tier}] kid must be YYYY-MM.`);
+    }
+    if (typeof ringKid !== 'string' || !PERIOD_RE.test(ringKid)) {
+      throw new Error(`The relay bundle tierKeys[${tier}] ringKid must be YYYY-MM.`);
+    }
+    if (!isPlainObject(keyring)) throw new Error(`The relay bundle tierKeys[${tier}] keyring is missing.`);
+    validateKeyring(keyring as Record<string, string>, `relay bundle tierKeys[${tier}] keyring`);
+    if (!isRawKey(ringKey)) throw new Error(`The relay bundle tierKeys[${tier}] ringKey must be a 32-byte base64url key.`);
+    if (raw.ringId !== undefined && (typeof raw.ringId !== 'string' || !raw.ringId.trim())) {
+      throw new Error(`The relay bundle tierKeys[${tier}] ringId must be a non-empty string when present.`);
+    }
+    out[tier] = {
+      kid,
+      keyring: keyring as Record<string, string>,
+      ringKid,
+      ringKey,
+      ...(typeof raw.ringId === 'string' && raw.ringId.trim() ? { ringId: raw.ringId.trim() } : {})
+    };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 export function validateBundlePlaintext (value: unknown): RelayBundlePlaintext {
   if (!isPlainObject(value)) throw new Error('The relay bundle payload must be an object.');
   const keyring = value.keyring;
   if (!isPlainObject(keyring)) throw new Error('The relay bundle keyring is missing.');
-  for (const [kid, key] of Object.entries(keyring)) {
-    if (!PERIOD_RE.test(kid)) throw new Error('The relay bundle keyring contains an invalid period.');
-    if (!isRawKey(key)) throw new Error('The relay bundle keyring contains an invalid content key.');
-  }
+  validateKeyring(keyring as Record<string, string>, 'relay bundle keyring');
   if (typeof value.ringKid !== 'string' || !PERIOD_RE.test(value.ringKid)) {
     throw new Error('The relay bundle ringKid must be YYYY-MM.');
   }
@@ -80,13 +137,15 @@ export function validateBundlePlaintext (value: unknown): RelayBundlePlaintext {
   if (value.ringId !== undefined && (typeof value.ringId !== 'string' || !value.ringId.trim())) {
     throw new Error('The relay bundle ringId must be a non-empty string when present.');
   }
+  const tierKeys = validateTierKeys(value.tierKeys);
   return {
     keyring: keyring as Record<string, string>,
     ringKid: value.ringKid,
     ringKey: value.ringKey,
     period: value.period,
     createdAt: new Date(value.createdAt).toISOString(),
-    ...(value.ringId ? { ringId: String(value.ringId).trim() } : {})
+    ...(value.ringId ? { ringId: String(value.ringId).trim() } : {}),
+    ...(tierKeys ? { tierKeys } : {})
   };
 }
 
@@ -162,6 +221,10 @@ export function zeroBundlePlaintext (plaintext: RelayBundlePlaintext | null): vo
   try {
     zeroBytes(base64UrlDecode(plaintext.ringKey));
     for (const key of Object.values(plaintext.keyring)) zeroBytes(base64UrlDecode(key));
+    for (const set of Object.values(plaintext.tierKeys || {})) {
+      zeroBytes(base64UrlDecode(set.ringKey));
+      for (const key of Object.values(set.keyring)) zeroBytes(base64UrlDecode(key));
+    }
   } catch {
     // Best effort only.
   }

@@ -36,7 +36,7 @@ independently audited**.
    granted only after every comment is on chain.
 7. **Content-key custody.** The bundle is encrypted at rest; plaintext keys are
    only in memory; logs and SQLite never contain the bundle passphrase, posting
-   WIF or plaintext keyring.
+   WIF or plaintext keyrings (member or named tiers).
 8. **Reader fail-closed.** Missing, expired, revoked, wrong-blog, wrong-scope,
    wrong-key or tampered certificates/shard/part hashes never yield plaintext.
 9. **Admin boundary.** Only loopback by default, bearer token on `/status` and

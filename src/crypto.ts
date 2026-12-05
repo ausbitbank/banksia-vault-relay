@@ -388,16 +388,16 @@ export async function unwrapRingKey (
   return base64UrlEncode(ring);
 }
 
-/** §9.3 keyring seal. AAD is `banksia.vault.keyring.v1|blog|period`. */
+/** §9.3 keyring seal. AAD is `banksia.vault.keyring.v1|blog|period[|tier]`. */
 export async function sealKeyring (
   keyring: Record<string, string>,
   ringKeyB64: string,
-  context: { blog: string; period: string }
+  context: { blog: string; period: string; tier?: string }
 ): Promise<{ alg: typeof VAULT_ALG; comp?: typeof COMPRESSION_GZIP; iv: string; ct: string }> {
   if (!isPlainObject(keyring)) throw new VaultCryptoError('VAULT_BAD_INPUT', 'The keyring must be an object.');
   const key = await importAesKey(ringKeyB64, 'ring key');
   const iv = randomBytes(GCM_IV_BYTES);
-  const aad = utf8(`${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}`);
+  const aad = utf8(keyringAad(context));
   const packed = gzipIfSmaller(utf8(canonicalJson(keyring)));
   const ct = await aesGcmEncrypt(key, packed.bytes, iv, aad);
   return {
@@ -408,10 +408,23 @@ export async function sealKeyring (
   };
 }
 
+/**
+ * `member` keeps the two-field AAD so legacy bulletins stay readable. A named
+ * tier appends its id, which stops a tier blob being moved into another tier or
+ * the member slot.
+ */
+function keyringAad (context: { blog: string; period: string; tier?: string }): string {
+  const tier = typeof context.tier === 'string' ? context.tier.trim() : '';
+  if (tier && tier !== 'member') {
+    return `${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}|${tier}`;
+  }
+  return `${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}`;
+}
+
 export async function openKeyring (
   sealed: { alg?: string; comp?: string; iv: string; ct: string },
   ringKeyB64: string,
-  context: { blog: string; period: string }
+  context: { blog: string; period: string; tier?: string }
 ): Promise<Record<string, string>> {
   if (sealed.alg !== undefined && sealed.alg !== VAULT_ALG) {
     throw new VaultCryptoError('VAULT_BAD_INPUT', `Unsupported keyring algorithm: ${sealed.alg}`);
@@ -419,7 +432,7 @@ export async function openKeyring (
   const key = await importAesKey(ringKeyB64, 'ring key');
   const iv = base64UrlDecode(sealed.iv);
   if (iv.length !== GCM_IV_BYTES) throw new VaultCryptoError('VAULT_BAD_INPUT', 'The keyring IV must be 12 bytes.');
-  const aad = utf8(`${KEYRING_AAD_PREFIX}|${context.blog}|${context.period}`);
+  const aad = utf8(keyringAad(context));
   let plain = await aesGcmDecrypt(key, base64UrlDecode(sealed.ct), iv, aad);
   if (sealed.comp !== undefined && sealed.comp !== null) {
     if (sealed.comp !== COMPRESSION_GZIP) {

@@ -118,6 +118,12 @@ describe('v2 shard scaling', () => {
       seq: 1,
       keyring: { [period]: base64UrlEncode(randomBytes(32)) },
       ringKey: base64UrlEncode(randomBytes(32)),
+      tierKeyrings: {
+        patron: {
+          keyring: { [period]: base64UrlEncode(randomBytes(32)) },
+          ringKey: base64UrlEncode(randomBytes(32))
+        }
+      },
       shardCount: 512,
       descriptors,
       shardAlg: BULLETIN_SHARD_ALG_WIDE,
@@ -127,6 +133,8 @@ describe('v2 shard scaling', () => {
       sign: payload => signPostingPayload(payload, fixture.relayWif)
     });
     expect(manifest.shardAlg).toBe(BULLETIN_SHARD_ALG_WIDE);
+    expect(manifest.tierKeyrings?.patron).toBeDefined();
+    expect(manifest.tierKeyrings?.patron.alg).toBeUndefined();
     expect(Buffer.byteLength(JSON.stringify({
       app: 'banksia.io',
       banksia_vault_bulletin: manifest
@@ -181,6 +189,52 @@ describe('relay-authored bulletins', () => {
     expect(unwrapped).toBe(ringKey);
     expect(await openKeyring(bundle.bulletin.keyring, unwrapped, { blog: BLOG, period })).toEqual(keyring);
     expect(bundle.parts).toHaveLength(0);
+  });
+
+  it('seals named-tier keyrings with a tier-bound AAD and signs them', async () => {
+    const fixture = await makeCertificate();
+    const period = '2026-11';
+    const ringKey = base64UrlEncode(randomBytes(32));
+    const keyring = { [period]: base64UrlEncode(randomBytes(32)) };
+    const patronRingKey = base64UrlEncode(randomBytes(32));
+    const patronKeyring = { [period]: base64UrlEncode(randomBytes(32)) };
+    const { entries } = await entriesFor(1, period);
+
+    const bundle = await buildRelayBulletinBundle({
+      blog: BLOG,
+      period,
+      seq: 2,
+      keyring,
+      ringKey,
+      tierKeyrings: { patron: { keyring: patronKeyring, ringKey: patronRingKey } },
+      entries,
+      signer: RELAY,
+      certificate: fixture.cert,
+      sign: payload => signPostingPayload(payload, fixture.relayWif)
+    });
+
+    const sealed = bundle.bulletin.tierKeyrings?.patron;
+    expect(sealed).toBeDefined();
+    expect(await openKeyring(sealed!, patronRingKey, { blog: BLOG, period, tier: 'patron' })).toEqual(patronKeyring);
+    await expect(openKeyring(sealed!, patronRingKey, { blog: BLOG, period })).rejects.toThrow();
+    await expect(openKeyring(sealed!, ringKey, { blog: BLOG, period, tier: 'patron' })).rejects.toThrow();
+
+    const verified = await verifyRelayBulletin(bundle.bulletin, {
+      certificate: fixture.cert,
+      certHash: fixture.certHash,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey
+    });
+    expect(verified.ok).toBe(true);
+
+    const moved = { ...bundle.bulletin, tierKeyrings: { supporter: sealed! } };
+    const tampered = await verifyRelayBulletin(moved, {
+      certificate: fixture.cert,
+      certHash: fixture.certHash,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey
+    });
+    expect(tampered.ok).toBe(false);
   });
 
   it('splits large entry lists into signed parts and fails closed on tampering', async () => {

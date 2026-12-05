@@ -340,4 +340,34 @@ describe('relay bundle', () => {
       blog: 'alice', relayAccount: 'other-relay'
     })).rejects.toThrow('different relay account');
   });
+
+  it('round-trips named-tier key sets and rejects member in the tier map', async () => {
+    const period = '2026-11';
+    const tierKeyring = { [period]: base64UrlEncode(randomBytes(32)) };
+    const tierRingKey = base64UrlEncode(randomBytes(32));
+    const plaintext = {
+      keyring: { [period]: base64UrlEncode(randomBytes(32)) },
+      ringKid: period,
+      ringKey: base64UrlEncode(randomBytes(32)),
+      period,
+      createdAt: new Date().toISOString(),
+      tierKeys: {
+        patron: { kid: period, keyring: tierKeyring, ringKid: period, ringKey: tierRingKey, ringId: 'patron-ring' }
+      }
+    };
+    const bundle = await createRelayBundle(plaintext, 'passphrase', {
+      blog: 'alice', relayAccount: 'alice-relay', iterations: 10_000
+    });
+    const opened = await openRelayBundle(bundle, 'passphrase', {
+      blog: 'alice', relayAccount: 'alice-relay'
+    });
+    expect(opened.plaintext.tierKeys).toEqual(plaintext.tierKeys);
+
+    await expect(createRelayBundle({
+      ...plaintext,
+      tierKeys: { member: plaintext.tierKeys.patron }
+    }, 'passphrase', {
+      blog: 'alice', relayAccount: 'alice-relay', iterations: 10_000
+    })).rejects.toThrow('invalid tier id');
+  });
 });

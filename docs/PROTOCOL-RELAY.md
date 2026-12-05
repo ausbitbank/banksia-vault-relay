@@ -1,7 +1,9 @@
 # Banksia Vault relay extension — `banksia.vault.relay@1`
 
-Status: **v0.2.0-rc.2, optional extension.** The base protocol remains
+Status: **v0.2.2-dev, optional extension.** The base protocol remains
 `banksia.vault@1`; a deployment without a relay must behave exactly as before.
+The relay-bundle `tierKeys` and bulletin `tierKeyrings` fields are a compatible
+addition to v0.2.x.
 
 - **Normative base protocol:** [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md)
 - **App-side companion:** [`vault-relay.md`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-relay.md)
@@ -68,6 +70,9 @@ these relay fields:
   "seq": 3,
   "issued": "2026-11-28T12:00:00Z",
   "keyring": { "alg": "A256GCM", "comp": "gzip", "iv": "...", "ct": "..." },
+  "tierKeyrings": {
+    "patron": { "alg": "A256GCM", "iv": "...", "ct": "..." }
+  },
   "entries": [],
   "parts": [],
   "claims": [],
@@ -87,25 +92,31 @@ Rules:
    decrypted keyring blob is gzip and is decompressed with a bounded output
    before JSON parsing. The relay applies the same rule to the relay bundle
    envelope. Unknown `comp` values fail closed.
-1. The comment author is `delegate_account`; it is parented under the creator's
+1. `tierKeyrings` is optional and carries one sealed keyring per named tier.
+   `member` stays in `keyring`. Each named tier is sealed with AAD
+   `banksia.vault.keyring.v1|blog|period|tier`, exactly as §9.3 of the base
+   protocol; the member keyring keeps the two-field AAD. A verifier MUST reject
+   a `member` entry inside `tierKeyrings`, an unknown `alg`/`comp`, or a
+   malformed blob. The field is covered by the manifest signature.
+2. The comment author is `delegate_account`; it is parented under the creator's
    `blog.vault.container`.
-2. `signer === delegate_account`.
-3. `sig` covers
+3. `signer === delegate_account`.
+4. `sig` covers
    `banksia.vault.bulletin.v1|canonicalJson(bulletin without sig, keyringHash recomputed)`.
    The v1 keyring hash rule is unchanged.
-4. `delegation.certHash` MUST equal the canonical hash of the current creator
+5. `delegation.certHash` MUST equal the canonical hash of the current creator
    certificate, and `delegation.delegate_account`/`delegate` MUST equal the
    certificate.
-5. The reader fetches the current certificate from the creator's blog metadata,
+6. The reader fetches the current certificate from the creator's blog metadata,
    verifies the creator posting signature and time window, checks blog/scope/key,
    then verifies the bulletin with `delegation.delegate`.
-6. The relay MUST stop before signing if the certificate is absent, expired,
+7. The relay MUST stop before signing if the certificate is absent, expired,
    not yet valid, has the wrong blog/scope/key, has a changed hash, or the relay
    account no longer controls `delegate`.
-7. The relay cannot write the creator's `blog.vault.bulletin` pointer. Readers
+8. The relay cannot write the creator's `blog.vault.bulletin` pointer. Readers
    MUST fall back to container replies and choose the newest valid delegated
    bulletin when the pointer is stale, missing or self-signed.
-8. Multi-part bulletins use the v1 manifest/parts format. Manifest and parts are
+9. Multi-part bulletins use the v1 manifest/parts format. Manifest and parts are
    both authored by the relay account. Part hashes are signed by the manifest.
 
 ### 3.1 v2 sharded bulletins
@@ -180,10 +191,61 @@ known even before any grant exists.
 
 ### 3.4 Grant tiers
 
-The product extension may set `tier` (defaults to the plan id). The relay wraps
-every grant header with that tier and preserves it in v1 entries and in the
-optional sixth v2 tuple element. The premium post's `banksia_vault.tier` must
-match; readers use the entry tier for the HKDF info and AES-GCM AAD.
+The product extension may set `tier` (defaults to the plan id). A relay uses the
+configured product tier for every grant it issues:
+
+- `member` uses the bundle's top-level `keyring`/`ringKey`.
+- A named tier uses `tierKeys[tier]` from the bundle.
+- The bulletin carries the member keyring in `keyring` and every bundle tier in
+  `tierKeyrings`; readers must not need a special relay path.
+- A product tier absent from the bundle is a hard error. The relay must not fall
+  back to the member ring key or it would issue a grant that opens the wrong
+  content.
+- The relay tags v1 entries and the optional sixth v2 tuple element with the
+  tier. The premium post's `banksia_vault.tier` must match; readers use the entry
+  tier for the HKDF info and AES-GCM AAD.
+- A relay still watches one product and publishes entries for one tier. A
+  multi-product blog must not point one relay at a subset of its tiers: the
+  relay's newer bulletin would supersede the creator bulletin and omit the other
+  tiers' entries. Multi-product relay support is a separate follow-up.
+
+### 3.5 Relay bundle
+
+The relay imports `banksia.vault.relay@1` from the creator dashboard. The
+plaintext is:
+
+```json
+{
+  "keyring": { "2026-11": "<32-byte base64url>" },
+  "ringKid": "2026-11",
+  "ringKey": "<32-byte base64url>",
+  "period": "2026-11",
+  "createdAt": "2026-11-28T12:00:00Z",
+  "ringId": "opaque-reuse-id",
+  "tierKeys": {
+    "patron": {
+      "kid": "2026-11",
+      "keyring": { "2026-11": "<32-byte base64url>" },
+      "ringKid": "2026-11",
+      "ringKey": "<32-byte base64url>",
+      "ringId": "opaque-tier-reuse-id"
+    }
+  }
+}
+```
+
+- `keyring`/`ringKey` are the member key set. `member` MUST NOT also appear in
+  `tierKeys`.
+- `tierKeys` is optional; its absence means a single-tier (member) bundle.
+- Every tier id matches `^[a-z][a-z0-9_-]{0,31}$`; every `kid`/`ringKid` is
+  `YYYY-MM`; every ring key and content key is 32 raw bytes.
+- `ringId`/`tierKeys[tier].ringId` are opaque reuse hints. They are not secret
+  and are not needed to decrypt.
+- The envelope is PBKDF2-SHA256 310k + AES-256-GCM with AAD
+  `banksia.vault.relay@1|blog|relay_account`. The relay holds the ciphertext at
+  rest and decrypts into memory only.
+- A bundle carries every tier the creator exports. Treat the relay as trusted
+  for all of those tiers' plaintext.
 
 ## 4. Reader verification order
 
@@ -216,6 +278,6 @@ additive: a self-signed creator bulletin always remains valid.
 ## 6. Scope of trust
 
 The relay is trusted for **availability and content-key custody**, not for
-identity or money. A fully compromised relay can leak the keyring it holds and
-issue free grants, but cannot post as the creator, change the creator's pointer,
-or move funds.
+identity or money. A fully compromised relay can leak every keyring in its
+bundle (member and any named tiers) and issue free grants, but cannot post as
+the creator, change the creator's pointer, or move funds.

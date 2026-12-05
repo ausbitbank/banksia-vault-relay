@@ -10,6 +10,8 @@ signed delegated grant bulletins while the creator is offline.
   self-sovereign path, without a relay.
 - Content-key custody is the trust boundary: a compromised relay can leak
   content or issue free grants, but cannot post as the creator or move funds.
+- A bundle can carry named-tier key sets; the relay seals `tierKeyrings` and
+  issues the product's declared tier. A missing tier stops issuance.
 
 Base spec: [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md).
 Relay spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:

@@ -98,7 +98,7 @@ export function accountWithMetadata (name: string, key: string, cert?: RelayCert
   };
 }
 
-export function productPost (overrides: Record<string, unknown> = {}): Record<string, unknown> {
+export function productPost (overrides: Record<string, unknown> = {}, planOverrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     author: BLOG,
     permlink: 'membership',
@@ -118,7 +118,8 @@ export function productPost (overrides: Record<string, unknown> = {}): Record<st
         plan: 'member',
         container: 'banksia-vault',
         archive: 'all',
-        executions: 12
+        executions: 12,
+        ...planOverrides
       }
     }),
     ...overrides

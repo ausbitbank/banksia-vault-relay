@@ -44,6 +44,7 @@ class MockHive {
   irreversibleBlock = 100;
   transactionBlock = 10;
   productAvailable = true;
+  productTier = '';
 
   async getAccount (name: string): Promise<Record<string, unknown> | null> {
     this.accountCalls.push([name]);
@@ -56,7 +57,11 @@ class MockHive {
   }
 
   async getContent (author: string, permlink: string): Promise<Record<string, unknown> | null> {
-    if (author === BLOG && permlink === 'membership') return this.productAvailable ? productPost() : null;
+    if (author === BLOG && permlink === 'membership') {
+      return this.productAvailable
+        ? productPost({}, this.productTier ? { tier: this.productTier } : {})
+        : null;
+    }
     if (author === BLOG && permlink === 'banksia-vault') {
       return { author: BLOG, permlink, json_metadata: JSON.stringify({ banksia_vault_container: true }) };
     }
@@ -123,7 +128,7 @@ class MockHive {
   }
 }
 
-async function setup (options: { failOnce?: boolean; period?: string } = {}): Promise<{
+async function setup (options: { failOnce?: boolean; period?: string; tier?: string; includeTierKeys?: boolean } = {}): Promise<{
   relay: Relay;
   db: RelayDatabase;
   hive: MockHive;
@@ -135,12 +140,26 @@ async function setup (options: { failOnce?: boolean; period?: string } = {}): Pr
 }> {
   const fixture = await makeCertificate();
   const period = options.period || new Date().toISOString().slice(0, 7);
+  const tier = options.tier && options.tier !== 'member' ? options.tier : '';
   const plaintext = {
     keyring: { [period]: base64UrlEncode(randomBytes(32)) },
     ringKid: period,
     ringKey: base64UrlEncode(randomBytes(32)),
     period,
-    createdAt: new Date().toISOString()
+    createdAt: new Date().toISOString(),
+    ...(tier && options.includeTierKeys !== false
+      ? {
+          tierKeys: {
+            [tier]: {
+              kid: period,
+              ringKid: period,
+              ringKey: base64UrlEncode(randomBytes(32)),
+              ringId: `${tier}-ring`,
+              keyring: { [period]: base64UrlEncode(randomBytes(32)) }
+            }
+          }
+        }
+      : {})
   };
   const bundle = await createRelayBundle(plaintext, 'bundle-pass', {
     blog: BLOG,
@@ -150,6 +169,7 @@ async function setup (options: { failOnce?: boolean; period?: string } = {}): Pr
   const bundleText = JSON.stringify(bundle);
   const reader = await makeReaderKeyPair();
   const hive = new MockHive();
+  hive.productTier = tier;
   hive.accounts.set(BLOG, accountWithMetadata(BLOG, fixture.creatorPublicKey, fixture.cert));
   hive.accounts.set(RELAY, accountWithMetadata(RELAY, fixture.relayPublicKey));
   hive.history = [paymentRow({ readerKey: reader.publicKey, txid: 'c'.repeat(40) })];
@@ -245,6 +265,39 @@ describe('mocked Hive integration', () => {
     const header = { blog: BLOG, rkt: entry.rkt, period, tier: entry.tier, expires: entry.expires };
     const ringKey = await unwrapRingKey(entry, reader.privateKey, header, reader.publicKey);
     expect(await openKeyring(bulletin.keyring, ringKey, { blog: BLOG, period })).toEqual(plaintext.keyring);
+  });
+
+  it('issues a named-tier grant from the bundle tier key set', async () => {
+    const { relay, hive, fixture, reader, plaintext } = await setup({ tier: 'patron' });
+    const result = await relay.cycle();
+    expect(result.issue.issued).toBe(true);
+
+    const comment = hive.broadcasts[0]!.ops[0]![1];
+    const bulletin = JSON.parse(String(comment.json_metadata)).banksia_vault_bulletin;
+    expect(bulletin.tierKeyrings).toHaveProperty('patron');
+    expect(bulletin.entries[0].tier).toBe('patron');
+
+    const verified = await verifyRelayBulletin(bulletin, {
+      certificate: fixture.cert,
+      certHash: fixture.certHash,
+      relayAccount: RELAY,
+      relayPublicKey: fixture.relayPublicKey
+    });
+    expect(verified.ok).toBe(true);
+
+    const entry = bulletin.entries[0];
+    const period = plaintext.period;
+    const header = { blog: BLOG, rkt: entry.rkt, period, tier: 'patron', expires: entry.expires };
+    const ringKey = await unwrapRingKey(entry, reader.privateKey, header, reader.publicKey);
+    expect(ringKey).toBe(plaintext.tierKeys!.patron.ringKey);
+    expect(await openKeyring(bulletin.tierKeyrings.patron, ringKey, {
+      blog: BLOG, period, tier: 'patron'
+    })).toEqual(plaintext.tierKeys!.patron.keyring);
+  });
+
+  it('stops issuance when the product tier is absent from the bundle', async () => {
+    const { relay } = await setup({ tier: 'patron', includeTierKeys: false });
+    await expect(relay.cycle()).rejects.toThrow('no key set for tier "patron"');
   });
 
   it('issues a gift grant to the recipient registered device keys', async () => {

@@ -5,7 +5,8 @@
 The relay is **optional** and never required for the base product. It holds:
 
 - the dedicated relay account's **posting** WIF;
-- the encrypted relay bundle (keyring + current ring key) and its passphrase;
+- the encrypted relay bundle (the member keyring + ring key and every exported
+  named-tier keyring + ring key) and its passphrase;
 - SQLite state: txids, reader public keys, subscription ids, payment metadata.
 
 It never holds or requests:
@@ -25,6 +26,10 @@ certificate and rotate the relay key/bundle after a compromise.
   No new crypto dependency.
 - Relay bundle encrypted at rest with PBKDF2-SHA256 (310k) + AES-256-GCM and
   AAD `banksia.vault.relay@1|<blog>|<relay_account>`.
+- Named-tier keyrings are sealed with AAD
+  `banksia.vault.keyring.v1|<blog>|<period>|<tier>`; a blob moved to another
+  tier or the member slot fails the tag check. Issuance fails closed when the
+  product tier is absent from the bundle.
 - Dedicated relay account; certificate names its posting public key.
 - Certificate signature, blog, delegate account/key, scope, time window, hash
   and current relay authority checked before every issuance.
@@ -50,7 +55,7 @@ certificate and rotate the relay key/bundle after a compromise.
 
 | Threat | Impact | Mitigation / residual risk |
 | --- | --- | --- |
-| Relay host compromise | Keyring leak, free grants | Content-key custody is the boundary; revoke cert, rotate relay key and bundle. Already-issued grants cannot be recalled. |
+| Relay host compromise | Keyring leak, free grants | Content-key custody is the boundary for every tier in the bundle; export only tiers the relay should serve. Revoke cert, rotate relay key and bundle. Already-issued grants cannot be recalled. |
 | Relay posting WIF leak | Attacker can post as relay | Revoke certificate (rewrite blog metadata) and rotate posting key. Attacker cannot post as creator. |
 | Bundle passphrase brute force | Keyring leak | PBKDF2 310k + high-entropy passphrase; host compromise is easier than offline guessing for a good passphrase. |
 | Stolen creator posting key | Full identity compromise | Out of scope for the relay; it never asks for the key. |

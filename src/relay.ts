@@ -327,6 +327,31 @@ export class Relay {
     return this.productCache?.plan.tier || this.productCache?.plan.plan || 'member';
   }
 
+  /**
+   * Raw key set for the tier this relay issues. `member` lives in the bundle's
+   * top-level fields; a named tier must be present in `tierKeys`, otherwise
+   * issuance fails closed instead of wrapping the wrong ring key.
+   */
+  private tierKeySet (tier: string): { keyring: Record<string, string>; ringKey: string } {
+    if (!this.bundle) throw new Error('The relay bundle is locked.');
+    const name = String(tier || 'member').trim() || 'member';
+    if (name === 'member') return { keyring: this.bundle.keyring, ringKey: this.bundle.ringKey };
+    const set = this.bundle.tierKeys?.[name];
+    if (!set) {
+      throw new Error(`The relay bundle has no key set for tier "${name}". Export a bundle that includes that tier.`);
+    }
+    return { keyring: set.keyring, ringKey: set.ringKey };
+  }
+
+  /** Sealed named-tier inputs for the bulletin; `member` stays separate. */
+  private tierKeyrings (): Record<string, { keyring: Record<string, string>; ringKey: string }> | undefined {
+    const tiers = this.bundle?.tierKeys;
+    if (!tiers || !Object.keys(tiers).length) return undefined;
+    return Object.fromEntries(
+      Object.entries(tiers).map(([tier, set]) => [tier, { keyring: set.keyring, ringKey: set.ringKey }])
+    );
+  }
+
   /** Fetch and parse the chain product, with a short TTL. */
   async getPlan (force = false): Promise<PaymentPlan> {
     const now = this.clock.now();
@@ -774,7 +799,7 @@ export class Relay {
           if (!/^[0-9a-f]{16}$/.test(rkt) || typeof tuple[1] !== 'string' || typeof tuple[2] !== 'string' ||
             typeof tuple[3] !== 'string' || !Number.isInteger(tuple[4])) continue;
           const tier = typeof tuple[5] === 'string' && tuple[5].trim() ? tuple[5].trim() : 'member';
-          reuse.set(rkt, {
+          reuse.set(`${tier}:${rkt}`, {
             rkt,
             alg: 'P256-HKDF-SHA256-A256GCM',
             epk: tuple[1],
@@ -798,12 +823,13 @@ export class Relay {
     const entries: BulletinEntry[] = [];
     const seen = new Set<string>();
     const tier = this.tier();
+    const ringKey = this.tierKeySet(tier).ringKey;
     for (const [readerKey, expiry] of readers) {
       const rkt = await readerKeyThumbprint(readerKey);
       if (seen.has(rkt)) continue;
       seen.add(rkt);
       const expires = new Date(expiry).toISOString();
-      const existing = reuse.get(rkt);
+      const existing = reuse.get(`${tier}:${rkt}`);
       if (existing && existing.tier === tier && Date.parse(existing.expires) === Date.parse(expires)) {
         entries.push(existing);
         continue;
@@ -815,7 +841,7 @@ export class Relay {
         tier,
         expires
       };
-      const wrapped = await wrapRingKey(this.bundle.ringKey, readerKey, header);
+      const wrapped = await wrapRingKey(ringKey, readerKey, header);
       entries.push({ rkt, ...wrapped, tier, expires });
     }
     return entries;
@@ -962,6 +988,7 @@ export class Relay {
         seq,
         keyring: this.bundle.keyring,
         ringKey: this.bundle.ringKey,
+        tierKeyrings: this.tierKeyrings(),
         shardCount,
         descriptors: plan.descriptors,
         shardAlg: plan.shardAlg,
@@ -985,6 +1012,7 @@ export class Relay {
         seq,
         keyring: this.bundle.keyring,
         ringKey: this.bundle.ringKey,
+        tierKeyrings: this.tierKeyrings(),
         entries,
         signer: this.config.relayAccount,
         certificate: this.certificate!,
@@ -1415,6 +1443,7 @@ export class Relay {
         seq,
         keyring: this.bundle!.keyring,
         ringKey: this.bundle!.ringKey,
+        tierKeyrings: this.tierKeyrings(),
         shardCount,
         descriptors: planned.descriptors,
         shardAlg: planned.shardAlg,
@@ -1445,6 +1474,7 @@ export class Relay {
       seq,
       keyring: this.bundle!.keyring,
       ringKey: this.bundle!.ringKey,
+      tierKeyrings: this.tierKeyrings(),
       entries,
       signer: this.config.relayAccount,
       certificate: this.certificate!,

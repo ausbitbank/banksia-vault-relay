@@ -214,11 +214,17 @@ compatibility if a signed comment-based list replaces it.
 
 ## Stale bundle period
 
-The relay bundle carries one period/ring key. If the bundle period is not the
+The relay bundle carries one period with a member ring key and any named-tier
+ring keys. If the bundle period is not the
 current UTC month, `run` pauses payment ingestion and issuance, `/health` reports
 `ok: false` with `bundleCurrent: false`, and `doctor` fails the `bundle-period`
 check. Export a fresh bundle from the dashboard and restart/import it. This
 prevents grants being queued against an old period when a new month starts.
+A bundle exported from a vault with named tiers must include the product tier;
+otherwise `doctor` fails `bundle-tier` and issuance stops instead of using the
+member key. A bundle exported before the dashboard added `tierKeys` is still a
+valid member bundle, but it cannot serve a named product tier: update the app,
+re-export the bundle, and re-run `doctor`.
 
 ## Certificate checks
 
