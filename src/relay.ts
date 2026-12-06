@@ -37,7 +37,7 @@ import { readerDevicesForAccount } from './devices.js';
 import { revokedAccountsForBlog } from './revocations.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
-import type { HiveAccount, HiveClient, HiveContent } from './hive.js';
+import type { HiveAccount, HiveClient } from './hive.js';
 import type { Logger } from './logger.js';
 import {
   currentPeriod,
@@ -48,6 +48,7 @@ import {
   normalizeAccount,
   parseProductPost,
   parseVaultMemo,
+  productRef,
   verifyPayment,
   type PaymentPlan,
   type VerifiedPayment
@@ -123,8 +124,8 @@ export interface RelayStatus {
 }
 
 interface ProductCache {
-  plan: PaymentPlan;
-  post: HiveContent;
+  plans: Map<string, PaymentPlan>;
+  failures: string[];
   expires: number;
 }
 
@@ -317,14 +318,23 @@ export class Relay {
     if (changed) this.logger.warn('Relay certificate is not usable; issuance is stopped.', { reason });
   }
 
-  /** Container the product declares; readers follow this, not relay config. */
-  private container (): string {
-    return this.productCache?.plan.container || this.config.container;
+  /** Usable plans currently cached, in config order. */
+  private cachedPlans (): PaymentPlan[] {
+    if (!this.productCache) return [];
+    return this.config.products
+      .map(ref => this.productCache!.plans.get(ref))
+      .filter((plan): plan is PaymentPlan => Boolean(plan));
   }
 
-  /** Entitlement tier the product declares; defaults to the plan id. */
+  /** Container the products declare; readers follow this, not relay config. */
+  private container (): string {
+    return this.cachedPlans()[0]?.container || this.config.container;
+  }
+
+  /** Entitlement tier the products declare; defaults to member. */
   private tier (): string {
-    return this.productCache?.plan.tier || this.productCache?.plan.plan || 'member';
+    const plan = this.cachedPlans()[0];
+    return plan?.tier || plan?.plan || 'member';
   }
 
   /**
@@ -352,23 +362,96 @@ export class Relay {
     );
   }
 
-  /** Fetch and parse the chain product, with a short TTL. */
-  async getPlan (force = false): Promise<PaymentPlan> {
+  /**
+   * Fetch and parse every configured chain product, with a short TTL.
+   *
+   * Every product on one relay must declare the same container and entitlement
+   * tier. A bulletin has one keyring and one tier, so accepting mixed
+   * containers or tiers would silently strand readers. A temporarily
+   * missing/inactive product is kept out of the usable set and retried on the
+   * next TTL; the other levels keep working.
+   */
+  private async loadPlans (force = false): Promise<Map<string, PaymentPlan>> {
     const now = this.clock.now();
-    if (!force && this.productCache && this.productCache.expires > now) return this.productCache.plan;
-    const [author, permlink] = this.config.product.split('/');
-    const post = await this.hive.getContent(author!, permlink!);
-    const parsed = parseProductPost(post, { author, permlink });
-    if (!parsed.ok) throw new Error(`The chain product is not usable: ${parsed.reason}`);
-    if (parsed.plan.author !== this.config.blog) throw new Error('The product author does not match the blog.');
-    if (parsed.plan.container !== this.config.container) {
-      this.logger.warn('Product container differs from config; using the product value.', {
-        productContainer: parsed.plan.container,
-        configured: this.config.container
-      });
+    if (!force && this.productCache && this.productCache.expires > now) return this.productCache.plans;
+
+    const plans = new Map<string, PaymentPlan>();
+    const failures: string[] = [];
+    for (const ref of this.config.products) {
+      const [author, permlink] = ref.split('/');
+      try {
+        const post = await this.hive.getContent(author!, permlink!);
+        const parsed = parseProductPost(post, { author, permlink });
+        if (!parsed.ok) {
+          failures.push(`${ref}: ${parsed.reason}`);
+          continue;
+        }
+        if (parsed.plan.author !== this.config.blog) {
+          failures.push(`${ref}: product author does not match the blog`);
+          continue;
+        }
+        plans.set(parsed.plan.productKey, parsed.plan);
+      } catch (error) {
+        failures.push(`${ref}: ${(error as Error)?.message || 'could not be read'}`);
+      }
     }
-    this.productCache = { plan: parsed.plan, post: post!, expires: now + PRODUCT_CACHE_MS };
-    return parsed.plan;
+
+    const usable = [...plans.values()];
+    if (usable.length) {
+      const expectedContainer = usable[0]!.container;
+      const expectedTier = usable[0]!.tier || usable[0]!.plan || 'member';
+      for (const plan of usable) {
+        if (plan.container !== expectedContainer) {
+          throw new Error(
+            `All products on one relay must share the container ${expectedContainer}; ${plan.product} declares ${plan.container}.`
+          );
+        }
+        if ((plan.tier || plan.plan || 'member') !== expectedTier) {
+          throw new Error(
+            `All products on one relay must share the tier ${expectedTier}; ${plan.product} declares ${plan.tier || plan.plan || 'member'}.`
+          );
+        }
+      }
+      if (expectedContainer !== this.config.container) {
+        this.logger.warn('Product container differs from config; using the product value.', {
+          productContainer: expectedContainer,
+          configured: this.config.container
+        });
+      }
+    }
+
+    this.productCache = { plans, failures, expires: now + PRODUCT_CACHE_MS };
+    if (failures.length) {
+      this.logger.warn('Some configured products are not usable this cycle.', { failures });
+    }
+    return plans;
+  }
+
+  /** Every usable product, in config order. */
+  async getPlans (force = false): Promise<PaymentPlan[]> {
+    const plans = await this.loadPlans(force);
+    const ordered = this.config.products
+      .map(ref => plans.get(ref))
+      .filter((plan): plan is PaymentPlan => Boolean(plan));
+    if (!ordered.length) {
+      const failures = this.productCache?.failures?.join('; ') || 'no products configured';
+      throw new Error(`The chain products are not usable: ${failures}`);
+    }
+    return ordered;
+  }
+
+  /** The first usable product, preferring the legacy default product. */
+  async getPlan (force = false): Promise<PaymentPlan> {
+    const plans = await this.getPlans(force);
+    return plans.find(plan => plan.productKey === this.config.product) || plans[0]!;
+  }
+
+  /** The plan named by a payment memo, or null when it is not configured. */
+  async getPlanFor (productKey: string, force = false): Promise<PaymentPlan | null> {
+    const key = String(productKey || '').trim().toLowerCase();
+    if (!key) return null;
+    const plans = await this.loadPlans(force);
+    return plans.get(key) || null;
   }
 
   private async refreshHead (): Promise<void> {
@@ -504,8 +587,7 @@ export class Relay {
       return { inserted: 0, scanned: 0, truncated: false };
     }
 
-    // The product is only needed for a row that looks like a Vault payment.
-    let plan: PaymentPlan | null = null;
+    // The products are only needed for a row that looks like a Vault payment.
     let from = -1;
     let oldestFetched = Number.POSITIVE_INFINITY;
     let maxIndex = cursor;
@@ -546,8 +628,26 @@ export class Relay {
         // Cheap local filters first: an unrelated inbound transfer must not
         // require the chain product post (or stall polling if it is missing).
         if (normalizeAccount(record.op[1].to) !== this.config.blog) continue;
-        if (!parseVaultMemo(record.op[1].memo)) continue;
-        plan ??= await this.getPlan();
+        const memo = parseVaultMemo(record.op[1].memo);
+        if (!memo) continue;
+        const productKey = productRef(memo.product.author, memo.product.permlink);
+        const plan = await this.getPlanFor(productKey);
+        if (!plan) {
+          if (this.config.products.includes(productKey)) {
+            // The product is configured but temporarily missing/inactive. Do
+            // not advance the cursor past this payment or it would be lost when
+            // the level comes back.
+            const index = Array.isArray(row) ? Number(row[0]) : NaN;
+            if (!Number.isInteger(index)) {
+              throw new Error(`Cannot defer a payment for unusable product ${productKey} without a history index.`);
+            }
+            deferredIndex = Math.min(deferredIndex, index);
+            this.logger.debug('Payment product is not usable yet.', { product: productKey });
+          } else {
+            this.logger.debug('Payment product is not configured.', { product: productKey });
+          }
+          continue;
+        }
         const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
         if (!payment.ok) {
           if (payment.code !== 'duplicate' && payment.code !== 'not-payment') {
@@ -1338,7 +1438,8 @@ export class Relay {
       throw new Error(`The relay bundle period ${this.bundle?.period || '?'} is not the current UTC month.`);
     }
     await this.refreshHead();
-    const plan = await this.getPlan(true);
+    const plans = await this.getPlans(true);
+    const plan = plans.find(item => item.productKey === this.config.product) || plans[0]!;
     if (!(await this.checkCertificate(true))) throw new Error(`Certificate is not usable: ${this.certificateReason}`);
     const cursor = this.getCursor();
     const probe = await this.hive.getAccountHistoryFiltered(
@@ -1358,6 +1459,7 @@ export class Relay {
     const known = new Set<string>();
     const payments: VerifiedPayment[] = [];
     const giftPayments: VerifiedPayment[] = [];
+    const giftPlans = new Map<string, PaymentPlan>();
     const seenReaders = new Map<string, string>();
     for (const row of rows) {
       const index = Array.isArray(row) ? Number(row[0]) : NaN;
@@ -1366,11 +1468,14 @@ export class Relay {
       if (!record) continue;
       if (record.op[0] !== 'transfer' && record.op[0] !== 'fill_recurrent_transfer') continue;
       if (normalizeAccount(record.op[1].to) !== this.config.blog) continue;
-      if (!parseVaultMemo(record.op[1].memo)) continue;
-      const payment = await verifyPayment(row, plan, { seenTxids: known, now: this.clock.now() });
+      const memo = parseVaultMemo(record.op[1].memo);
+      if (!memo) continue;
+      const rowPlan = await this.getPlanFor(productRef(memo.product.author, memo.product.permlink));
+      if (!rowPlan) continue;
+      const payment = await verifyPayment(row, rowPlan, { seenTxids: known, now: this.clock.now() });
       if (!payment.ok) continue;
       if (!(await this.isConfirmed(payment))) continue;
-      const expires = grantExpiry(payment, plan);
+      const expires = grantExpiry(payment, rowPlan);
       if (!expires || Date.parse(expires) <= this.clock.now()) continue;
       // Dry run starts from the same cursor as a real cycle; skip anything the
       // durable grants or gift queue already owns without loading all history.
@@ -1379,6 +1484,7 @@ export class Relay {
       payments.push(payment);
       if (payment.giftFor) {
         giftPayments.push(payment);
+        giftPlans.set(payment.txid, rowPlan);
         continue;
       }
       const existing = seenReaders.get(payment.readerKey);
@@ -1393,7 +1499,7 @@ export class Relay {
         ? await this.registeredDevices(giftAccounts)
         : new Map<string, string[]>();
       for (const payment of giftPayments) {
-        const expires = grantExpiry(payment, plan);
+        const expires = grantExpiry(payment, giftPlans.get(payment.txid) || plan);
         if (!expires) continue;
         for (const key of devices.get(normalizeAccount(payment.giftFor)) || []) {
           const existing = seenReaders.get(key);

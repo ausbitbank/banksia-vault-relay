@@ -154,6 +154,37 @@ describe('config and secrets', () => {
     expect(() => normalizeConfig({ v: 1, blog: 'alice', product: 'alice/x', relayAccount: 'alice-relay', hive: { nodes: ['http://evil.example'] } })).toThrow();
   });
 
+  it('accepts multiple products for one blog and keeps the first as the default', () => {
+    const config = normalizeConfig({
+      v: 1,
+      blog: 'alice',
+      products: ['alice/membership', 'alice/membership-patron', 'alice/membership'],
+      relayAccount: 'alice-relay'
+    }, '/tmp');
+    expect(config.product).toBe('alice/membership');
+    expect(config.products).toEqual(['alice/membership', 'alice/membership-patron']);
+    // A legacy single-product config still normalizes to a one-item list.
+    expect(normalizeConfig({
+      v: 1,
+      blog: 'alice',
+      product: 'alice/membership',
+      relayAccount: 'alice-relay'
+    }).products).toEqual(['alice/membership']);
+    expect(normalizeConfig({
+      v: 1,
+      blog: 'alice',
+      product: 'alice/membership',
+      products: [],
+      relayAccount: 'alice-relay'
+    }).products).toEqual(['alice/membership']);
+    expect(() => normalizeConfig({
+      v: 1,
+      blog: 'alice',
+      products: ['alice/membership', 'bob/membership'],
+      relayAccount: 'alice-relay'
+    })).toThrow(/product must be <blog>\/<permlink>/);
+  });
+
   it('resolves relative paths against the config file directory', () => {
     const dir = tempDir();
     const file = join(dir, 'relay.config.json');

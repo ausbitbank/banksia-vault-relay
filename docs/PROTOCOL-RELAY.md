@@ -247,6 +247,23 @@ plaintext is:
 - A bundle carries every tier the creator exports. Treat the relay as trusted
   for all of those tiers' plaintext.
 
+### 3.5 Multiple products for one blog
+
+A relay returns one signed bulletin, so it can only serve one entitlement tier
+and one container per blog. It MAY watch several HOM product posts for that blog
+(for example support levels such as `alice/membership` and
+`alice/membership-patron`) when all of them declare the **same**
+`banksia_vault_product.container` and the **same** `tier`.
+
+- `relay.config.json` accepts `products: ["alice/membership", ...]`. The legacy
+  single `product` field remains valid and normalizes to a one-item list.
+- Each payment memo names its product. The relay verifies the payment against
+  that product's amount and recurrence, then issues the shared tier.
+- A product that is temporarily missing or inactive is skipped and retried; the
+  other products keep issuing. Mixed containers or tiers fail closed.
+- The relay refuses to guess: a creator changing a level's container or tier
+  must republish the product and re-export the bundle if the keyring changed.
+
 ## 4. Reader verification order
 
 1. Resolve the creator's current `blog.vault.relay` certificate.

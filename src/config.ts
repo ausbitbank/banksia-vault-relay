@@ -25,7 +25,13 @@ export interface RelayConfig {
   v: 1;
   id: string;
   blog: string;
+  /**
+   * The first configured product. Kept for configs and callers written before
+   * multiple support levels; always equal to `products[0]`.
+   */
   product: string;
+  /** Every product this relay verifies. All share one container and one tier. */
+  products: string[];
   container: string;
   relayAccount: string;
   bundleFile: string;
@@ -138,9 +144,20 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
   if (!HIVE_ACCOUNT_RE.test(relayAccount)) throw new Error('relayAccount must be a valid Hive account.');
   if (blog === relayAccount) throw new Error('The relay account must be separate from the creator blog.');
 
-  const product = String(raw.product || '').trim().toLowerCase();
-  const productRef = parseProductRef(product);
-  if (!productRef || productRef.author !== blog) throw new Error('product must be <blog>/<permlink>.');
+  const configuredProducts: unknown[] = Array.isArray(raw.products)
+    ? raw.products.filter(value => String(value || '').trim())
+    : (typeof raw.products === 'string'
+        ? raw.products.split(',').map(value => value.trim()).filter(Boolean)
+        : []);
+  const productValues = configuredProducts.length ? configuredProducts : [raw.product];
+  const products: string[] = [];
+  for (const value of productValues) {
+    const productRef = parseProductRef(String(value || '').trim().toLowerCase());
+    if (!productRef || productRef.author !== blog) throw new Error('product must be <blog>/<permlink>.');
+    const ref = `${productRef.author}/${productRef.permlink}`;
+    if (!products.includes(ref)) products.push(ref);
+  }
+  if (!products.length) throw new Error('product must be <blog>/<permlink>.');
   const container = String(raw.container || 'banksia-vault').trim().toLowerCase();
   if (!PERMLINK_RE.test(container)) throw new Error('container must be a valid permlink.');
 
@@ -166,7 +183,8 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
     v: 1,
     id,
     blog,
-    product: `${productRef.author}/${productRef.permlink}`,
+    product: products[0]!,
+    products,
     container,
     relayAccount,
     bundleFile,

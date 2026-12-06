@@ -75,6 +75,15 @@ opts in with `{ allowRelay: true }` / `{ allowDelegation: true }`:
 If the certificate is absent, expired, wrong-blog, wrong-scope, wrong-key or
 revoked, delegated bulletins are ignored and the normal paywall remains.
 
+## Multiple membership levels
+
+Membership levels are support levels, not separate content tiers. The app
+publishes one HOM product per level, but every level uses the same container and
+the same `member` tier. The relay therefore accepts `products: [...]` (or
+repeated `--product`) and verifies each payment against the product named in its
+memo. It publishes one shared bulletin. Products with different containers or
+tiers fail closed in `doctor` and at runtime.
+
 ## Deliberately unchanged
 
 - Self-signed `signer === blog` verification and all v1 crypto/payment rules.

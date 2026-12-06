@@ -34,12 +34,20 @@ interface ParsedArgs {
   command: string;
   positionals: string[];
   flags: Map<string, string | true>;
+  /** Every value supplied for a flag, in order. */
+  multiFlags: Map<string, string[]>;
 }
 
 function parseArgs (argv: string[]): ParsedArgs {
   const [command = 'help', ...rest] = argv;
   const positionals: string[] = [];
   const flags = new Map<string, string | true>();
+  const multiFlags = new Map<string, string[]>();
+  const record = (key: string, value: string): void => {
+    const values = multiFlags.get(key) ?? [];
+    values.push(value);
+    multiFlags.set(key, values);
+  };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
     if (!arg.startsWith('--')) {
@@ -49,18 +57,20 @@ function parseArgs (argv: string[]): ParsedArgs {
     const eq = arg.indexOf('=');
     if (eq > 2) {
       flags.set(arg.slice(2, eq), arg.slice(eq + 1));
+      record(arg.slice(2, eq), arg.slice(eq + 1));
       continue;
     }
     const key = arg.slice(2);
     const next = rest[i + 1];
     if (next && !next.startsWith('--')) {
       flags.set(key, next);
+      record(key, next);
       i++;
     } else {
       flags.set(key, true);
     }
   }
-  return { command, positionals, flags };
+  return { command, positionals, flags, multiFlags };
 }
 
 function flag (args: ParsedArgs, name: string): string | undefined {
@@ -70,6 +80,19 @@ function flag (args: ParsedArgs, name: string): string | undefined {
 
 function boolFlag (args: ParsedArgs, name: string): boolean {
   return args.flags.has(name);
+}
+
+/** Repeatable `--product` plus a comma-separated `--products`, deduplicated. */
+function productFlags (args: ParsedArgs): string[] {
+  const values = [...(args.multiFlags.get('product') || [])];
+  const plural = flag(args, 'products');
+  if (plural) values.push(...plural.split(','));
+  const products: string[] = [];
+  for (const value of values) {
+    const ref = String(value || '').trim().toLowerCase();
+    if (ref && !products.includes(ref)) products.push(ref);
+  }
+  return products;
 }
 
 function configPath (args: ParsedArgs): string {
@@ -105,8 +128,9 @@ Bootstrap options (managed hosts: start with no tenants):
 
 Init options:
   --blog <account>            creator blog account
-  --product <author/permlink> membership product post
-  --container <permlink>      hidden grant container (default banksia-vault)
+  --product <author/permlink> membership product post; repeat for levels
+  --products <a/b,c/d>        comma-separated products (alternative to repeat)
+  --container <permlink>      shared hidden grant container (default banksia-vault)
   --relay-account <account>   dedicated relay Hive account
   --bundle <path>             creator-exported encrypted relay bundle
   --portal-url <url>          public upload portal (required to run)
@@ -124,8 +148,9 @@ Init options:
 Add options (adds a blog/relay pair to an existing setup):
   --id <slug>                 stable relay id (default: blog slug)
   --blog <account>            creator blog account
-  --product <author/permlink> membership product post
-  --container <permlink>      hidden grant container (default banksia-vault)
+  --product <author/permlink> membership product post; repeat for levels
+  --products <a/b,c/d>        comma-separated products (alternative to repeat)
+  --container <permlink>      shared hidden grant container (default banksia-vault)
   --relay-account <account>   dedicated relay Hive account
   --bundle <path>             creator-exported encrypted relay bundle
 
@@ -170,6 +195,7 @@ function suiteToRaw (suite: RelaySuiteConfig, baseDir: string): Record<string, u
       id: relay.id,
       blog: relay.blog,
       product: relay.product,
+      products: relay.products,
       container: relay.container,
       relayAccount: relay.relayAccount,
       bundleFile: relative(baseDir, relay.bundleFile),
@@ -200,7 +226,7 @@ async function listCommand (args: ParsedArgs): Promise<number> {
   process.stdout.write(`Relay suite: ${suite.relays.length} blog${suite.relays.length === 1 ? '' : 's'}\n`);
   for (const relay of suite.relays) {
     process.stdout.write(
-      `- ${relay.id}: @${relay.blog} -> @${relay.relayAccount} | ${relay.product} | ` +
+      `- ${relay.id}: @${relay.blog} -> @${relay.relayAccount} | ${relay.products.join(', ')} | ` +
       `bundle ${relative(baseDir, relay.bundleFile)} | secrets ${relative(baseDir, relay.secretFile)}\n`
     );
   }
@@ -218,8 +244,12 @@ async function addCommand (args: ParsedArgs): Promise<number> {
     if (suite.relays.some(relay => relay.blog === blog)) {
       throw new Error(`@${blog} is already configured as relay ${suite.relays.find(relay => relay.blog === blog)!.id}.`);
     }
-    const product = flag(args, 'product') || await ask(rl, 'Membership product (author/permlink)');
-    const container = flag(args, 'container') || await ask(rl, 'Hidden grant container permlink', 'banksia-vault');
+    const products = productFlags(args);
+    if (!products.length) {
+      const answer = await ask(rl, 'Membership product(s), comma-separated (author/permlink)');
+      products.push(...answer.split(',').map(item => item.trim().toLowerCase()).filter(Boolean));
+    }
+    const container = flag(args, 'container') || await ask(rl, 'Shared hidden grant container permlink', 'banksia-vault');
     const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
     const id = relayId(flag(args, 'id') || blog);
     if (suite.relays.some(relay => relay.id === id)) throw new Error(`Relay id ${id} already exists.`);
@@ -251,7 +281,8 @@ async function addCommand (args: ParsedArgs): Promise<number> {
     (raw.relays as unknown[]).push({
       id,
       blog,
-      product,
+      product: products[0],
+      products,
       container,
       relayAccount,
       bundleFile: relative(baseDir, bundleTarget),
@@ -366,8 +397,12 @@ async function initCommand (args: ParsedArgs): Promise<number> {
   const rl = createInterface({ input: stdin, output: stdout });
   try {
     const blog = (flag(args, 'blog') || await ask(rl, 'Creator blog account')).toLowerCase();
-    const product = flag(args, 'product') || await ask(rl, 'Membership product (author/permlink)');
-    const container = flag(args, 'container') || await ask(rl, 'Hidden grant container permlink', 'banksia-vault');
+    const products = productFlags(args);
+    if (!products.length) {
+      const answer = await ask(rl, 'Membership product(s), comma-separated (author/permlink)');
+      products.push(...answer.split(',').map(item => item.trim().toLowerCase()).filter(Boolean));
+    }
+    const container = flag(args, 'container') || await ask(rl, 'Shared hidden grant container permlink', 'banksia-vault');
     const relayAccount = (flag(args, 'relay-account') || await ask(rl, 'Dedicated relay Hive account')).toLowerCase();
     const portalUrl = requirePortalUrl(flag(args, 'portal-url') || String(process.env.PORTAL_URL || ''));
     const bundleSource = resolve(process.cwd(), flag(args, 'bundle') || await ask(rl, 'Encrypted relay bundle path'));
@@ -401,7 +436,8 @@ async function initCommand (args: ParsedArgs): Promise<number> {
     const rawConfig = {
       v: 1,
       blog,
-      product,
+      product: products[0],
+      products,
       container,
       relayAccount,
       portal: portalUrl,

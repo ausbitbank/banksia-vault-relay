@@ -17,6 +17,20 @@ node dist/cli.js run --dry-run    # optional: one no-write sample cycle
 node dist/cli.js run
 ```
 
+For membership levels, repeat `--product` for every active level product. All
+level products must declare the same container and tier (Banksia's support
+levels use `banksia-vault` and `member`):
+
+```bash
+node dist/cli.js init \
+  --blog alice \
+  --product alice/membership \
+  --product alice/membership-patron \
+  --container banksia-vault \
+  --relay-account alice-relay \
+  --bundle ./relay-bundle.json
+```
+
 `init` writes:
 
 - `relay.config.json` (non-secret, mode 0600)
