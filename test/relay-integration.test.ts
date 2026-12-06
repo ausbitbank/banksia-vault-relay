@@ -328,6 +328,34 @@ describe('mocked Hive integration', () => {
     expect(bulletin.entries[0].tier).toBe('member');
   });
 
+  it('issues inherited lower-tier entries for a higher-tier purchase', async () => {
+    const { relay, hive, reader, config } = await setup({ tier: 'patron' });
+    // setup({ tier: 'patron' }) creates the patron key set; keep the default
+    // product on member so the relay watches one product per tier.
+    hive.productTier = '';
+    config.products.push(`${BLOG}/membership-patron`);
+    const patron = productPost({ permlink: 'membership-patron' }, {
+      plan: 'patron',
+      tier: 'patron',
+      inherits: ['member']
+    });
+    hive.posts.set(`${BLOG}/membership-patron`, patron);
+    hive.history = [paymentRow({
+      readerKey: reader.publicKey,
+      txid: '5'.repeat(40),
+      product: `${BLOG}/membership-patron`
+    })];
+
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(1);
+    expect(result.issue.issued).toBe(true);
+
+    const comment = hive.broadcasts[0]!.ops[0]![1];
+    const bulletin = JSON.parse(String(comment.json_metadata)).banksia_vault_bulletin;
+    expect(bulletin.entries).toHaveLength(2);
+    expect(new Set(bulletin.entries.map((entry: { tier: string }) => entry.tier))).toEqual(new Set(['member', 'patron']));
+  });
+
   it('keeps issuing for usable levels when another product is temporarily missing', async () => {
     const { relay, hive, reader, config } = await setup();
     config.products.push(`${BLOG}/membership-patron`);
@@ -365,14 +393,14 @@ describe('mocked Hive integration', () => {
     expect(db.statusCounts(BLOG).grantedGrants).toBe(1);
   });
 
-  it('rejects products that do not share one container or tier', async () => {
+  it('requires products to share one container but allows different tiers', async () => {
     const { relay, hive, config } = await setup();
     config.products.push(`${BLOG}/membership-patron`);
     const patron = productPost({ permlink: 'membership-patron' });
     const metadata = JSON.parse(String(patron.json_metadata)) as Record<string, unknown>;
     const extension = metadata.banksia_vault_product as Record<string, unknown>;
     extension.plan = 'patron';
-    extension.tier = 'member';
+    extension.tier = 'patron';
     extension.container = 'banksia-vault-patron';
     patron.json_metadata = JSON.stringify(metadata);
     hive.posts.set(`${BLOG}/membership-patron`, patron);
@@ -380,10 +408,10 @@ describe('mocked Hive integration', () => {
     await expect(relay.getPlans(true)).rejects.toThrow(/must share the container/);
 
     extension.container = 'banksia-vault';
-    extension.tier = 'patron';
     patron.json_metadata = JSON.stringify(metadata);
     hive.posts.set(`${BLOG}/membership-patron`, patron);
-    await expect(relay.getPlans(true)).rejects.toThrow(/must share the tier/);
+    const plans = await relay.getPlans(true);
+    expect(plans.map(plan => plan.tier)).toEqual(['member', 'patron']);
   });
 
   it('issues a gift grant to the recipient registered device keys', async () => {

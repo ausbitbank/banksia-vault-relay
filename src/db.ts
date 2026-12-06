@@ -64,6 +64,14 @@ export interface ReaderRow {
   expires: string;
 }
 
+export interface ReaderGrantRow {
+  account: string;
+  reader_key: string;
+  expires: string;
+  tiers_json: string;
+  payment_json: string;
+}
+
 export interface NewGrant {
   txid: string;
   blog: string;
@@ -73,6 +81,8 @@ export interface NewGrant {
   period: string;
   expires: string;
   payment: unknown;
+  /** Entitlement tiers this purchase unlocks, including the purchased tier. */
+  tiers?: string[];
 }
 
 export interface GiftRow {
@@ -83,6 +93,7 @@ export interface GiftRow {
   period: string;
   expires: string;
   payment_json: string;
+  tiers_json: string;
   state: 'pending' | 'issued' | 'expired';
   created_at: string;
   updated_at: string;
@@ -96,6 +107,7 @@ export interface NewGiftPayment {
   period: string;
   expires: string;
   payment: unknown;
+  tiers?: string[];
 }
 
 export interface NewBulletin {
@@ -154,6 +166,7 @@ export class RelayDatabase {
         state TEXT NOT NULL CHECK (state IN ('pending','queued','granted','failed')),
         expires TEXT NOT NULL,
         payment_json TEXT NOT NULL,
+        tiers_json TEXT NOT NULL DEFAULT '',
         bulletin_id INTEGER,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -171,6 +184,7 @@ export class RelayDatabase {
         period TEXT NOT NULL,
         expires TEXT NOT NULL,
         payment_json TEXT NOT NULL,
+        tiers_json TEXT NOT NULL DEFAULT '',
         state TEXT NOT NULL CHECK (state IN ('pending','issued','expired')),
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -230,6 +244,8 @@ export class RelayDatabase {
       CREATE INDEX IF NOT EXISTS idx_shards_period ON shards(blog, period);
     `);
     this.ensureColumn('grants', 'account', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('grants', 'tiers_json', "TEXT NOT NULL DEFAULT ''");
+    this.ensureColumn('gift_payments', 'tiers_json', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('bulletins', 'ring_id', "TEXT NOT NULL DEFAULT ''");
     this.ensureColumn('bulletins', 'manifest_permlink', "TEXT NOT NULL DEFAULT ''");
   }
@@ -280,8 +296,8 @@ export class RelayDatabase {
     const stamp = now.toISOString();
     const result = this.db.prepare(`
       INSERT OR IGNORE INTO grants
-        (txid, blog, account, reader_key, sub, period, seq, state, expires, payment_json, bulletin_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, NULL, ?, ?)
+        (txid, blog, account, reader_key, sub, period, seq, state, expires, payment_json, tiers_json, bulletin_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, NULL, 'pending', ?, ?, ?, NULL, ?, ?)
     `).run(
       grant.txid,
       grant.blog,
@@ -291,6 +307,7 @@ export class RelayDatabase {
       grant.period,
       grant.expires,
       JSON.stringify(grant.payment),
+      JSON.stringify(Array.isArray(grant.tiers) ? grant.tiers : []),
       stamp,
       stamp
     ) as { changes: number };
@@ -324,8 +341,8 @@ export class RelayDatabase {
     const stamp = now.toISOString();
     const result = this.db.prepare(`
       INSERT OR IGNORE INTO gift_payments
-        (txid, blog, account, sub, period, expires, payment_json, state, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+        (txid, blog, account, sub, period, expires, payment_json, tiers_json, state, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
     `).run(
       gift.txid,
       gift.blog,
@@ -334,6 +351,7 @@ export class RelayDatabase {
       gift.period,
       gift.expires,
       JSON.stringify(gift.payment),
+      JSON.stringify(Array.isArray(gift.tiers) ? gift.tiers : []),
       stamp,
       stamp
     ) as { changes: number };
@@ -397,6 +415,16 @@ export class RelayDatabase {
       GROUP BY account, reader_key
       ORDER BY account, reader_key
     `).all(blog, nowIso) as unknown as Array<{ account: string; reader_key: string; expires: string }>;
+  }
+
+  /** Active grants with the tier set each purchase unlocks. */
+  activeReaderGrants (blog: string, nowIso: string): ReaderGrantRow[] {
+    return this.db.prepare(`
+      SELECT account, reader_key, expires, tiers_json, payment_json
+      FROM grants
+      WHERE blog = ? AND state IN ('pending','queued','granted') AND expires > ?
+      ORDER BY reader_key, expires
+    `).all(blog, nowIso) as unknown as ReaderGrantRow[];
   }
 
   /** Active subscriber accounts and their newest expiry. */

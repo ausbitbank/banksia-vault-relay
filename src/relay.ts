@@ -331,14 +331,39 @@ export class Relay {
     return this.cachedPlans()[0]?.container || this.config.container;
   }
 
-  /** Entitlement tier the products declare; defaults to member. */
-  private tier (): string {
-    const plan = this.cachedPlans()[0];
-    return plan?.tier || plan?.plan || 'member';
+  /** Tiers a purchase unlocks: its own tier plus every inherited lower tier. */
+  private planTiers (plan: PaymentPlan): string[] {
+    const tier = String(plan?.tier || plan?.plan || 'member').trim() || 'member';
+    const tiers = [tier];
+    for (const inherited of plan?.inherits || []) {
+      const name = String(inherited || '').trim();
+      if (name && !tiers.includes(name)) tiers.push(name);
+    }
+    return tiers;
+  }
+
+  /** Parse a stored `tiers_json` list, falling back to the payment plan tier. */
+  private grantTiers (tiersJson: string, paymentJson = ''): string[] {
+    let tiers: string[] = [];
+    try {
+      const value = JSON.parse(tiersJson || '[]');
+      if (Array.isArray(value)) tiers = value.filter(item => typeof item === 'string' && item.trim()).map(item => item.trim());
+    } catch {
+      // Older rows have no tiers_json.
+    }
+    if (!tiers.length && paymentJson) {
+      try {
+        const payment = JSON.parse(paymentJson) as { plan?: unknown };
+        if (typeof payment.plan === 'string' && payment.plan.trim()) tiers = [payment.plan.trim()];
+      } catch {
+        // Ignore malformed historical payment JSON.
+      }
+    }
+    return tiers.length ? [...new Set(tiers)] : ['member'];
   }
 
   /**
-   * Raw key set for the tier this relay issues. `member` lives in the bundle's
+   * Raw key set for one entitlement tier. `member` lives in the bundle's
    * top-level fields; a named tier must be present in `tierKeys`, otherwise
    * issuance fails closed instead of wrapping the wrong ring key.
    */
@@ -365,9 +390,9 @@ export class Relay {
   /**
    * Fetch and parse every configured chain product, with a short TTL.
    *
-   * Every product on one relay must declare the same container and entitlement
-   * tier. A bulletin has one keyring and one tier, so accepting mixed
-   * containers or tiers would silently strand readers. A temporarily
+   * Multiple products on one relay must share one container, because readers
+   * follow one bulletin. Their tiers may differ: each payment unlocks its own
+   * tier plus the product's declared `inherits` list. A temporarily
    * missing/inactive product is kept out of the usable set and retried on the
    * next TTL; the other levels keep working.
    */
@@ -399,16 +424,10 @@ export class Relay {
     const usable = [...plans.values()];
     if (usable.length) {
       const expectedContainer = usable[0]!.container;
-      const expectedTier = usable[0]!.tier || usable[0]!.plan || 'member';
       for (const plan of usable) {
         if (plan.container !== expectedContainer) {
           throw new Error(
             `All products on one relay must share the container ${expectedContainer}; ${plan.product} declares ${plan.container}.`
-          );
-        }
-        if ((plan.tier || plan.plan || 'member') !== expectedTier) {
-          throw new Error(
-            `All products on one relay must share the tier ${expectedTier}; ${plan.product} declares ${plan.tier || plan.plan || 'member'}.`
           );
         }
       }
@@ -678,7 +697,8 @@ export class Relay {
             sub: payment.sub,
             period: this.bundle?.period || currentPeriod(this.clock.now()),
             expires,
-            payment
+            payment,
+            tiers: this.planTiers(plan)
           }, new Date(this.clock.now()));
           known.add(payment.txid);
           if (isNewGift) {
@@ -701,7 +721,8 @@ export class Relay {
           sub: payment.sub,
           period: this.bundle?.period || currentPeriod(this.clock.now()),
           expires,
-          payment
+          payment,
+          tiers: this.planTiers(plan)
         }, new Date(this.clock.now()));
         known.add(payment.txid);
         if (isNew) {
@@ -867,7 +888,8 @@ export class Relay {
           sub: gift.sub,
           period: gift.period,
           expires: gift.expires,
-          payment
+          payment,
+          tiers: this.grantTiers(gift.tiers_json, gift.payment_json)
         }, now);
         if (insertedGrant) created++;
         else if (this.db.hasTxid(txid)) present = true;
@@ -916,33 +938,37 @@ export class Relay {
     return reuse;
   }
 
-  /** Wrap the ring key for every reader in the supplied map. */
-  private async buildReaderEntries (readers: Map<string, string>): Promise<BulletinEntry[]> {
+  /** Wrap every tier's ring key for every reader in the supplied map. */
+  private async buildReaderEntries (
+    readers: Map<string, { expires: string; tiers: Set<string> }>
+  ): Promise<BulletinEntry[]> {
     if (!this.bundle) throw new Error('The relay bundle is locked.');
     const reuse = this.reusableEntries();
     const entries: BulletinEntry[] = [];
     const seen = new Set<string>();
-    const tier = this.tier();
-    const ringKey = this.tierKeySet(tier).ringKey;
-    for (const [readerKey, expiry] of readers) {
+    for (const [readerKey, reader] of readers) {
       const rkt = await readerKeyThumbprint(readerKey);
-      if (seen.has(rkt)) continue;
-      seen.add(rkt);
-      const expires = new Date(expiry).toISOString();
-      const existing = reuse.get(`${tier}:${rkt}`);
-      if (existing && existing.tier === tier && Date.parse(existing.expires) === Date.parse(expires)) {
-        entries.push(existing);
-        continue;
+      const expires = new Date(reader.expires).toISOString();
+      for (const tier of reader.tiers) {
+        const key = `${tier}:${rkt}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const existing = reuse.get(key);
+        if (existing && Date.parse(existing.expires) === Date.parse(expires)) {
+          entries.push(existing);
+          continue;
+        }
+        const keySet = this.tierKeySet(tier);
+        const header = {
+          blog: this.config.blog,
+          rkt,
+          period: this.bundle.period,
+          tier,
+          expires
+        };
+        const wrapped = await wrapRingKey(keySet.ringKey, readerKey, header);
+        entries.push({ rkt, ...wrapped, tier, expires });
       }
-      const header = {
-        blog: this.config.blog,
-        rkt,
-        period: this.bundle.period,
-        tier,
-        expires
-      };
-      const wrapped = await wrapRingKey(ringKey, readerKey, header);
-      entries.push({ rkt, ...wrapped, tier, expires });
     }
     return entries;
   }
@@ -950,10 +976,20 @@ export class Relay {
   /** Build entries from active payments plus registered reader devices. */
   private async buildEntries (nowMs = this.clock.now()): Promise<BulletinEntry[]> {
     const nowIso = new Date(nowMs).toISOString();
-    const rows = this.db.activeReaderAccounts(this.config.blog, nowIso);
+    const rows = this.db.activeReaderGrants(this.config.blog, nowIso);
     const revoked = await this.revokedAccounts();
-    const readers = new Map<string, string>();
+    const readers = new Map<string, { expires: string; tiers: Set<string> }>();
     const revokedReaderKeys = new Set<string>();
+    const add = (key: string, expires: string, tiers: string[]): void => {
+      if (!key) return;
+      let entry = readers.get(key);
+      if (!entry) {
+        entry = { expires, tiers: new Set() };
+        readers.set(key, entry);
+      }
+      if (Date.parse(expires) > Date.parse(entry.expires)) entry.expires = expires;
+      for (const tier of tiers) entry.tiers.add(tier);
+    };
     const accounts = [...new Set(rows.map(row => row.account).filter(Boolean))];
     const devices = accounts.length ? await this.registeredDevices(accounts) : new Map<string, string[]>();
     for (const row of rows) {
@@ -961,22 +997,11 @@ export class Relay {
         revokedReaderKeys.add(row.reader_key);
         continue;
       }
-      if (!readers.has(row.reader_key) || Date.parse(row.expires) > Date.parse(readers.get(row.reader_key)!)) {
-        readers.set(row.reader_key, row.expires);
-      }
-      for (const key of devices.get(row.account) || []) {
-        if (!readers.has(key) || Date.parse(row.expires) > Date.parse(readers.get(key)!)) {
-          readers.set(key, row.expires);
-        }
-      }
+      const tiers = this.grantTiers(row.tiers_json, row.payment_json);
+      add(row.reader_key, row.expires, tiers);
+      for (const key of devices.get(row.account) || []) add(key, row.expires, tiers);
     }
-    // Older databases may not have an account column populated yet; keep the
-    // primary payment keys so upgrading never drops a subscriber. Keys that a
-    // revoked account still owns are dropped first.
-    for (const row of this.db.activeReaders(this.config.blog, nowIso)) {
-      if (revokedReaderKeys.has(row.reader_key)) continue;
-      if (!readers.has(row.reader_key)) readers.set(row.reader_key, row.expires);
-    }
+    for (const key of revokedReaderKeys) readers.delete(key);
     return this.buildReaderEntries(readers);
   }
 
@@ -1460,7 +1485,17 @@ export class Relay {
     const payments: VerifiedPayment[] = [];
     const giftPayments: VerifiedPayment[] = [];
     const giftPlans = new Map<string, PaymentPlan>();
-    const seenReaders = new Map<string, string>();
+    const seenReaders = new Map<string, { expires: string; tiers: Set<string> }>();
+    const addReader = (key: string, expires: string, tiers: string[]): void => {
+      if (!key) return;
+      let entry = seenReaders.get(key);
+      if (!entry) {
+        entry = { expires, tiers: new Set() };
+        seenReaders.set(key, entry);
+      }
+      if (Date.parse(expires) > Date.parse(entry.expires)) entry.expires = expires;
+      for (const tier of tiers) entry.tiers.add(tier);
+    };
     for (const row of rows) {
       const index = Array.isArray(row) ? Number(row[0]) : NaN;
       if (Number.isInteger(index) && index <= cursor) continue;
@@ -1487,8 +1522,7 @@ export class Relay {
         giftPlans.set(payment.txid, rowPlan);
         continue;
       }
-      const existing = seenReaders.get(payment.readerKey);
-      if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(payment.readerKey, expires);
+      addReader(payment.readerKey, expires, this.planTiers(rowPlan));
     }
 
     if (giftPayments.length) {
@@ -1499,11 +1533,11 @@ export class Relay {
         ? await this.registeredDevices(giftAccounts)
         : new Map<string, string[]>();
       for (const payment of giftPayments) {
-        const expires = grantExpiry(payment, giftPlans.get(payment.txid) || plan);
+        const giftPlan = giftPlans.get(payment.txid) || plan;
+        const expires = grantExpiry(payment, giftPlan);
         if (!expires) continue;
         for (const key of devices.get(normalizeAccount(payment.giftFor)) || []) {
-          const existing = seenReaders.get(key);
-          if (!existing || Date.parse(expires) > Date.parse(existing)) seenReaders.set(key, expires);
+          addReader(key, expires, this.planTiers(giftPlan));
         }
       }
     }

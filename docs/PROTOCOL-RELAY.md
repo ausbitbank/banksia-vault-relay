@@ -249,20 +249,24 @@ plaintext is:
 
 ### 3.5 Multiple products for one blog
 
-A relay returns one signed bulletin, so it can only serve one entitlement tier
-and one container per blog. It MAY watch several HOM product posts for that blog
-(for example support levels such as `alice/membership` and
-`alice/membership-patron`) when all of them declare the **same**
-`banksia_vault_product.container` and the **same** `tier`.
+A relay returns one signed bulletin and one container per blog. It MAY watch
+several HOM product posts for that blog (for example membership levels such as
+`alice/membership` and `alice/membership-patron`) when all of them declare the
+**same** `banksia_vault_product.container`.
 
 - `relay.config.json` accepts `products: ["alice/membership", ...]`. The legacy
   single `product` field remains valid and normalizes to a one-item list.
 - Each payment memo names its product. The relay verifies the payment against
-  that product's amount and recurrence, then issues the shared tier.
+  that product's amount and recurrence.
+- A product declares its own `tier`. It may also declare
+  `inherits: ["member", ...]`, the lower tiers the purchase unlocks. The relay
+  wraps one entry for every tier in `[tier, ...inherits]` using that tier's ring
+  key. Every required tier key set must be present in the bundle, or issuance
+  fails closed.
 - A product that is temporarily missing or inactive is skipped and retried; the
-  other products keep issuing. Mixed containers or tiers fail closed.
+  other products keep issuing. Mixed containers fail closed.
 - The relay refuses to guess: a creator changing a level's container or tier
-  must republish the product and re-export the bundle if the keyring changed.
+  must republish the product and re-export the bundle if key sets changed.
 
 ## 4. Reader verification order
 

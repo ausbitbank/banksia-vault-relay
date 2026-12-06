@@ -18,8 +18,8 @@ node dist/cli.js run
 ```
 
 For membership levels, repeat `--product` for every active level product. All
-level products must declare the same container and tier (Banksia's support
-levels use `banksia-vault` and `member`):
+level products must declare the same container; tiers may differ and a product
+can inherit lower tiers (Banksia's default levels use `banksia-vault`):
 
 ```bash
 node dist/cli.js init \

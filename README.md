@@ -13,8 +13,9 @@ signed delegated grant bulletins while the creator is offline.
 - A bundle can carry named-tier key sets; the relay seals `tierKeyrings` and
   issues the product's declared tier. A missing tier stops issuance.
 - One relay can verify several product posts for the same blog. This is how
-  Banksia membership levels work: every level is a separate HOM product, but all
-  products on one relay share one container and one entitlement tier.
+  Banksia membership levels work: every level is a separate HOM product, all
+  products on one relay share one container, and a product may inherit lower
+  tiers.
 
 Base spec: [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md).
 Relay spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
@@ -38,8 +39,8 @@ npm ci
 npm run build
 
 # Interactive; pass --blog/--product/--relay-account/--bundle/--portal-url to
-# skip prompts. Repeat --product for membership levels that share one container
-# and tier. The portal URL is required to run.
+# skip prompts. Repeat --product for membership levels. Levels share one
+# container and may inherit lower tiers. The portal URL is required to run.
 node dist/cli.js init
 
 node dist/cli.js doctor
@@ -173,7 +174,8 @@ operator-triggered pass.
    blog, delegate account/key, scope, window, hash, relay posting authority).
 3. Read each configured HOM product post; derive recipient, HBD amount and
    recurrence from the chain — never from `blog.vault.price` or a URL. Products
-   for one blog must declare the same container and entitlement tier.
+   for one blog must share one container. Their tiers may differ; each product
+   can inherit lower tiers.
 4. Poll filtered account history, paginate backwards and wait for the configured
    confirmation depth (one block by default; optional irreversible-block gate).
    A one-row probe skips full pages while idle, and confirmation reads the block

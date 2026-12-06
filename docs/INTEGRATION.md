@@ -77,12 +77,14 @@ revoked, delegated bulletins are ignored and the normal paywall remains.
 
 ## Multiple membership levels
 
-Membership levels are support levels, not separate content tiers. The app
-publishes one HOM product per level, but every level uses the same container and
-the same `member` tier. The relay therefore accepts `products: [...]` (or
-repeated `--product`) and verifies each payment against the product named in its
-memo. It publishes one shared bulletin. Products with different containers or
-tiers fail closed in `doctor` and at runtime.
+Membership levels can be support levels or content tiers. The app publishes one
+HOM product per level; every level uses the same container, and each product
+declares its own `tier` plus an optional `inherits` list. The relay accepts
+`products: [...]` (or repeated `--product`), verifies each payment against the
+product named in its memo, and publishes one shared bulletin with an entry for
+the purchased tier and every inherited lower tier. Products with different
+containers fail closed in `doctor` and at runtime; missing tier key sets stop
+issuance.
 
 ## Deliberately unchanged
 
