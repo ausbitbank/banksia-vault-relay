@@ -2,6 +2,7 @@
   "v": 1,
   "blog": "alice",
   "product": "alice/membership",
+  "products": ["alice/membership", "alice/membership-patron"],
   "container": "banksia-vault",
   "relayAccount": "ausbit-relay",
   "bundleFile": "data/relay-bundle.json",

@@ -12,6 +12,9 @@ signed delegated grant bulletins while the creator is offline.
   content or issue free grants, but cannot post as the creator or move funds.
 - A bundle can carry named-tier key sets; the relay seals `tierKeyrings` and
   issues the product's declared tier. A missing tier stops issuance.
+- One relay can verify several product posts for the same blog. This is how
+  Banksia membership levels work: every level is a separate HOM product, but all
+  products on one relay share one container and one entitlement tier.
 
 Base spec: [`banksia.vault@1`](https://github.com/ausbitbank/banksia.io/blob/master/docs/integrations/vault-protocol.md).
 Relay spec: [`docs/PROTOCOL-RELAY.md`](docs/PROTOCOL-RELAY.md). Operations:
@@ -35,7 +38,8 @@ npm ci
 npm run build
 
 # Interactive; pass --blog/--product/--relay-account/--bundle/--portal-url to
-# skip prompts. The portal URL is required to run.
+# skip prompts. Repeat --product for membership levels that share one container
+# and tier. The portal URL is required to run.
 node dist/cli.js init
 
 node dist/cli.js doctor
@@ -145,7 +149,7 @@ host systemd timer in [`docs/OPERATIONS.md`](docs/OPERATIONS.md) instead.
 | --- | --- |
 | `bootstrap` | empty managed-host setup, no bundle, writes 0600 secrets |
 | `init` | interactive/flag setup, imports the encrypted bundle, writes 0600 secrets |
-| `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, product, container, no-broadcast sample bulletin |
+| `doctor` | Hive connectivity, chain id, relay key/authority/RC, certificate, bundle, every product, shared container/tier, no-broadcast sample bulletin |
 | `run` | run all configured blogs plus one admin server; `--dry-run` writes/broadcasts nothing |
 | `add` | add a blog/relay account to an existing setup, create its secret file and import its bundle |
 | `list` | list configured blog/relay pairs and their bundle/secret files |
@@ -167,8 +171,9 @@ operator-triggered pass.
 1. Decrypt the relay bundle into memory.
 2. Verify the current creator certificate from `blog.vault.relay` (signature,
    blog, delegate account/key, scope, window, hash, relay posting authority).
-3. Read the HOM product post; derive recipient, HBD amount and recurrence from
-   the chain — never from `blog.vault.price` or a URL.
+3. Read each configured HOM product post; derive recipient, HBD amount and
+   recurrence from the chain — never from `blog.vault.price` or a URL. Products
+   for one blog must declare the same container and entitlement tier.
 4. Poll filtered account history, paginate backwards and wait for the configured
    confirmation depth (one block by default; optional irreversible-block gate).
    A one-row probe skips full pages while idle, and confirmation reads the block

@@ -12,7 +12,7 @@ import { openRelayBundle } from './bundle.js';
 import type { RelayDatabase } from './db.js';
 import type { HiveClient } from './hive.js';
 import type { Logger } from './logger.js';
-import { normalizeAccount, parseProductPost } from './payments.js';
+import { normalizeAccount, parseProductPost, type PaymentPlan } from './payments.js';
 import { Relay } from './relay.js';
 import { postingKeysFromAccount, publicKeyForWif } from './signing.js';
 
@@ -161,23 +161,45 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
   let productOk = false;
   let productContainer = options.config.container;
   let productTier = 'member';
-  try {
-    const [author, permlink] = options.config.product.split('/');
-    const post = await options.hive.getContent(author!, permlink!);
-    const parsed = parseProductPost(post, { author, permlink });
-    if (!parsed.ok) {
-      add('product-post', false, parsed.reason);
-    } else {
-      productOk = true;
-      productContainer = parsed.plan.container;
-      productTier = parsed.plan.tier || parsed.plan.plan || 'member';
-      add('product-post', true, `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments, tier ${productTier}`);
-      if (parsed.plan.container !== options.config.container) {
-        add('container-config', true, `product uses ${parsed.plan.container}; relay config says ${options.config.container}`, true);
+  const productPlans: Array<{ ref: string; plan: PaymentPlan }> = [];
+  for (const ref of options.config.products) {
+    try {
+      const [author, permlink] = ref.split('/');
+      const post = await options.hive.getContent(author!, permlink!);
+      const parsed = parseProductPost(post, { author, permlink });
+      if (!parsed.ok) {
+        add(`product-post ${ref}`, false, parsed.reason);
+      } else {
+        productPlans.push({ ref, plan: parsed.plan });
+        const tier = parsed.plan.tier || parsed.plan.plan || 'member';
+        add(`product-post ${ref}`, true,
+          `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments, tier ${tier}`);
+      }
+    } catch (error) {
+      add(`product-post ${ref}`, false, safeDetail(error));
+    }
+  }
+  if (productPlans.length) {
+    productOk = productPlans.length === options.config.products.length;
+    productContainer = productPlans[0]!.plan.container;
+    productTier = productPlans[0]!.plan.tier || productPlans[0]!.plan.plan || 'member';
+    for (const { ref, plan } of productPlans) {
+      if (plan.container !== productContainer) {
+        productOk = false;
+        add('container-config', false,
+          `${ref} declares ${plan.container}; every level must share ${productContainer}`);
+      }
+      const tier = plan.tier || plan.plan || 'member';
+      if (tier !== productTier) {
+        productOk = false;
+        add('tier-config', false,
+          `${ref} declares tier ${tier}; every level must share ${productTier}`);
       }
     }
-  } catch (error) {
-    add('product-post', false, safeDetail(error));
+    if (productContainer !== options.config.container) {
+      add('container-config', true,
+        `products use ${productContainer}; relay config says ${options.config.container}`, true);
+    }
   }
 
   if (bundleOk && productOk) {
