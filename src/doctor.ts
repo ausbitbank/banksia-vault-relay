@@ -160,7 +160,7 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
 
   let productOk = false;
   let productContainer = options.config.container;
-  let productTier = 'member';
+  const requiredTiers = new Set<string>();
   const productPlans: Array<{ ref: string; plan: PaymentPlan }> = [];
   for (const ref of options.config.products) {
     try {
@@ -172,8 +172,11 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
       } else {
         productPlans.push({ ref, plan: parsed.plan });
         const tier = parsed.plan.tier || parsed.plan.plan || 'member';
+        requiredTiers.add(tier);
+        for (const inherited of parsed.plan.inherits || []) requiredTiers.add(inherited);
         add(`product-post ${ref}`, true,
-          `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments, tier ${tier}`);
+          `active: ${parsed.plan.amount} every ${parsed.plan.recurrence}h, ${parsed.plan.executions} payments, tier ${tier}` +
+          (parsed.plan.inherits?.length ? `, inherits ${parsed.plan.inherits.join(', ')}` : ''));
       }
     } catch (error) {
       add(`product-post ${ref}`, false, safeDetail(error));
@@ -182,18 +185,11 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
   if (productPlans.length) {
     productOk = productPlans.length === options.config.products.length;
     productContainer = productPlans[0]!.plan.container;
-    productTier = productPlans[0]!.plan.tier || productPlans[0]!.plan.plan || 'member';
     for (const { ref, plan } of productPlans) {
       if (plan.container !== productContainer) {
         productOk = false;
         add('container-config', false,
           `${ref} declares ${plan.container}; every level must share ${productContainer}`);
-      }
-      const tier = plan.tier || plan.plan || 'member';
-      if (tier !== productTier) {
-        productOk = false;
-        add('tier-config', false,
-          `${ref} declares tier ${tier}; every level must share ${productTier}`);
       }
     }
     if (productContainer !== options.config.container) {
@@ -203,14 +199,14 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
   }
 
   if (bundleOk && productOk) {
-    const hasTier = productTier === 'member' || Boolean(bundlePlaintext?.tierKeys?.[productTier]);
-    add('bundle-tier', hasTier, hasTier
-      ? `bundle provides the product tier ${productTier}`
-      : `bundle has no tierKeys.${productTier}; export a bundle that includes the product tier`);
-    const unused = Object.keys(bundlePlaintext?.tierKeys || {}).filter(tier => tier !== productTier);
+    const missing = [...requiredTiers].filter(tier => tier !== 'member' && !bundlePlaintext?.tierKeys?.[tier]);
+    add('bundle-tier', missing.length === 0, missing.length === 0
+      ? `bundle provides every product tier (${[...requiredTiers].join(', ')})`
+      : `bundle has no tierKeys for ${missing.join(', ')}; export a bundle that includes those tiers`);
+    const unused = Object.keys(bundlePlaintext?.tierKeys || {}).filter(tier => !requiredTiers.has(tier));
     if (unused.length) {
       add('bundle-tiers', true,
-        `bundle also exports ${unused.join(', ')}; this relay issues only ${productTier}, so those tiers keep no entries here`, true);
+        `bundle also exports ${unused.join(', ')}; this relay does not issue those products here`, true);
     }
   }
 
@@ -220,6 +216,18 @@ export async function runDoctor (options: DoctorOptions): Promise<DoctorResult> 
     add('container', exists, exists ? `container ${productContainer} is reachable` : 'container post not found');
   } catch (error) {
     add('container', false, safeDetail(error));
+  }
+
+  if (bundleOk && productOk) {
+    const missing = [...requiredTiers].filter(tier => tier !== 'member' && !bundlePlaintext?.tierKeys?.[tier]);
+    add('bundle-tier', missing.length === 0, missing.length === 0
+      ? `bundle provides every product tier (${[...requiredTiers].join(', ')})`
+      : `bundle has no tierKeys for ${missing.join(', ')}; export a bundle that includes those tiers`);
+    const unused = Object.keys(bundlePlaintext?.tierKeys || {}).filter(tier => !requiredTiers.has(tier));
+    if (unused.length) {
+      add('bundle-tiers', true,
+        `bundle also exports ${unused.join(', ')}; this relay does not issue those products here`, true);
+    }
   }
 
   if (bundleOk && productOk) {

@@ -27,6 +27,8 @@ export interface PaymentPlan {
   plan: string;
   /** Entitlement tier bound into the grant header; defaults to the plan id. */
   tier: string;
+  /** Lower tiers this purchase also unlocks, in inheritance order. */
+  inherits: string[];
   archive: string;
   status: number;
 }
@@ -95,6 +97,19 @@ function productTags (value: unknown): string[] {
   return tags;
 }
 
+function tierInherits (value: unknown, tier: string): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const name = item.trim().toLowerCase();
+    if (!PLAN_RE.test(name) || name === tier || out.includes(name)) continue;
+    out.push(name);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 function parseMetadata (value: unknown): Record<string, unknown> | null {
   let metadata = value;
   if (typeof metadata === 'string') {
@@ -160,6 +175,7 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
   const plan = typeof extension.plan === 'string' && PLAN_RE.test(extension.plan) ? extension.plan : 'member';
   const rawTier = typeof extension.tier === 'string' ? extension.tier.trim() : '';
   const tier = PLAN_RE.test(rawTier) ? rawTier : plan;
+  const inherits = tierInherits(extension.inherits, tier);
   const container = typeof extension.container === 'string' && PERMLINK_RE.test(extension.container)
     ? extension.container
     : 'banksia-vault';
@@ -181,6 +197,7 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
       container,
       plan,
       tier,
+      inherits,
       archive,
       status
     }

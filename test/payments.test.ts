@@ -64,6 +64,24 @@ describe('product plan derivation', () => {
     expect(parseProductPost(normalised).ok).toBe(true);
   });
 
+  it('reads inherited lower tiers from the product extension', () => {
+    const base = JSON.parse(String(productPost().json_metadata));
+    const tiered = productPost({
+      json_metadata: JSON.stringify({
+        ...base,
+        banksia_vault_product: {
+          ...base.banksia_vault_product,
+          plan: 'founder',
+          tier: 'founder',
+          inherits: ['member', 'patron', 'founder', 'bad id']
+        }
+      })
+    });
+    const parsed = parseProductPost(tiered);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.plan.inherits).toEqual(['member', 'patron']);
+  });
+
   it('reads the grant tier from the product extension, defaulting to the plan id', () => {
     const base = JSON.parse(String(productPost().json_metadata));
     const tiered = productPost({
