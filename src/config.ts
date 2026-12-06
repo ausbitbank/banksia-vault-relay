@@ -144,9 +144,12 @@ export function normalizeConfig (raw: unknown, baseDir = process.cwd()): RelayCo
   if (!HIVE_ACCOUNT_RE.test(relayAccount)) throw new Error('relayAccount must be a valid Hive account.');
   if (blog === relayAccount) throw new Error('The relay account must be separate from the creator blog.');
 
-  const productValues: unknown[] = Array.isArray(raw.products)
-    ? raw.products
-    : (typeof raw.products === 'string' ? raw.products.split(',') : [raw.product]);
+  const configuredProducts: unknown[] = Array.isArray(raw.products)
+    ? raw.products.filter(value => String(value || '').trim())
+    : (typeof raw.products === 'string'
+        ? raw.products.split(',').map(value => value.trim()).filter(Boolean)
+        : []);
+  const productValues = configuredProducts.length ? configuredProducts : [raw.product];
   const products: string[] = [];
   for (const value of productValues) {
     const productRef = parseProductRef(String(value || '').trim().toLowerCase());

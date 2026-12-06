@@ -170,6 +170,13 @@ describe('config and secrets', () => {
       product: 'alice/membership',
       relayAccount: 'alice-relay'
     }).products).toEqual(['alice/membership']);
+    expect(normalizeConfig({
+      v: 1,
+      blog: 'alice',
+      product: 'alice/membership',
+      products: [],
+      relayAccount: 'alice-relay'
+    }).products).toEqual(['alice/membership']);
     expect(() => normalizeConfig({
       v: 1,
       blog: 'alice',
