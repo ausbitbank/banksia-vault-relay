@@ -176,6 +176,16 @@ subscription expiry. A payment memo reader key is always included even if the
 registry is missing. This keeps multi-device readers working when the relay, not
 the dashboard, issues the bulletin.
 
+A key in `banksia.io.reader.revoked["<blog>"]` is excluded from the next
+bulletin even if it is the payment memo key. Rotation writes the old key there,
+so the old device stops receiving new grants; removing a key from `devices`
+alone is not enough to retire a payment key.
+
+The relay detects a device add/remove without a new payment by comparing a
+fingerprint of the desired reader set with the last issued one, and forces one
+bulletin when it changes. The device cache is five minutes, so a rotation can
+take one cache window to appear.
+
 ### 3.3 Gift payments
 
 A payment whose memo has `gift_for: "<account>"` belongs to the recipient, not

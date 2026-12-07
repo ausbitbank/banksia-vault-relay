@@ -33,7 +33,7 @@ import {
 } from './bulletin.js';
 import { openRelayBundle, zeroBundlePlaintext, type RelayBundlePlaintext } from './bundle.js';
 import { newestReplyBulletin, planRelayCleanup } from './cleanup.js';
-import { readerDevicesForAccount } from './devices.js';
+import { readerDevicesForAccount, revokedReaderDevicesForAccount } from './devices.js';
 import { revokedAccountsForBlog } from './revocations.js';
 import type { RelayConfig, RelaySecrets } from './config.js';
 import type { BulletinRow, RelayDatabase } from './db.js';
@@ -149,7 +149,7 @@ export class Relay {
   private lastRcCheckAt = 0;
   private lastMetaPersist = new Map<string, number>();
   private productCache: ProductCache | null = null;
-  private deviceCache = new Map<string, { expires: number; keys: string[] }>();
+  private deviceCache = new Map<string, { expires: number; keys: string[]; revoked: string[] }>();
   private revokedCache: { expires: number; accounts: Set<string> } = { expires: 0, accounts: new Set() };
   private relayPublicKey = '';
   private ringId = '';
@@ -802,19 +802,19 @@ export class Relay {
     }
   }
 
-  /** Cached reader device keys for active subscriber accounts. */
-  private async registeredDevices (accounts: string[], { force = false } = {}): Promise<Map<string, string[]>> {
+  /** Cached reader device keys and revocations for active subscriber accounts. */
+  private async registeredDevices (accounts: string[], { force = false } = {}): Promise<Map<string, { keys: string[]; revoked: string[] }>> {
     const now = this.clock.now();
     if (this.deviceCache.size > 2_000) {
       for (const [account, entry] of this.deviceCache) {
         if (entry.expires <= now) this.deviceCache.delete(account);
       }
     }
-    const out = new Map<string, string[]>();
+    const out = new Map<string, { keys: string[]; revoked: string[] }>();
     const missing: string[] = [];
     for (const account of accounts) {
       const cached = this.deviceCache.get(account);
-      if (!force && cached && cached.expires > now) out.set(account, cached.keys);
+      if (!force && cached && cached.expires > now) out.set(account, { keys: cached.keys, revoked: cached.revoked });
       else missing.push(account);
     }
     for (let offset = 0; offset < missing.length; offset += ACCOUNT_BATCH) {
@@ -824,7 +824,7 @@ export class Relay {
         accountsResult = await this.hive.getAccounts(batch);
       } catch (error) {
         this.recordError(error);
-        for (const account of batch) out.set(account, []);
+        for (const account of batch) out.set(account, { keys: [], revoked: [] });
         continue;
       }
       const byName = new Map<string, unknown>();
@@ -834,8 +834,9 @@ export class Relay {
       }
       for (const account of batch) {
         const keys = readerDevicesForAccount(byName.get(account), this.config.blog);
-        this.deviceCache.set(account, { expires: now + DEVICE_CACHE_MS, keys });
-        out.set(account, keys);
+        const revoked = revokedReaderDevicesForAccount(byName.get(account), this.config.blog);
+        this.deviceCache.set(account, { expires: now + DEVICE_CACHE_MS, keys, revoked });
+        out.set(account, { keys, revoked });
       }
     }
     return out;
@@ -867,7 +868,7 @@ export class Relay {
     let issued = 0;
     for (const gift of pending) {
       if (revoked.has(normalizeAccount(gift.account))) continue;
-      const keys = devices.get(normalizeAccount(gift.account)) || [];
+      const keys = devices.get(normalizeAccount(gift.account))?.keys || [];
       if (!keys.length) continue;
       let payment: unknown = {};
       try {
@@ -973,9 +974,12 @@ export class Relay {
     return entries;
   }
 
-  /** Build entries from active payments plus registered reader devices. */
-  private async buildEntries (nowMs = this.clock.now()): Promise<BulletinEntry[]> {
-    const nowIso = new Date(nowMs).toISOString();
+  /**
+   * The desired reader set for the current active payments and registered
+   * devices. Used both to build bulletin entries and to detect a device
+   * registry change that needs a forced reissue.
+   */
+  private async desiredReaders (nowIso: string): Promise<Map<string, { expires: string; tiers: Set<string> }>> {
     const rows = this.db.activeReaderGrants(this.config.blog, nowIso);
     const revoked = await this.revokedAccounts();
     const readers = new Map<string, { expires: string; tiers: Set<string> }>();
@@ -991,18 +995,44 @@ export class Relay {
       for (const tier of tiers) entry.tiers.add(tier);
     };
     const accounts = [...new Set(rows.map(row => row.account).filter(Boolean))];
-    const devices = accounts.length ? await this.registeredDevices(accounts) : new Map<string, string[]>();
+    const devices = accounts.length
+      ? await this.registeredDevices(accounts)
+      : new Map<string, { keys: string[]; revoked: string[] }>();
     for (const row of rows) {
       if (revoked.has(normalizeAccount(row.account))) {
         revokedReaderKeys.add(row.reader_key);
         continue;
       }
       const tiers = this.grantTiers(row.tiers_json, row.payment_json);
-      add(row.reader_key, row.expires, tiers);
-      for (const key of devices.get(row.account) || []) add(key, row.expires, tiers);
+      const registration = devices.get(row.account);
+      const revokedKeys = new Set(registration?.revoked || []);
+      if (!revokedKeys.has(row.reader_key)) add(row.reader_key, row.expires, tiers);
+      for (const key of registration?.keys || []) {
+        if (!revokedKeys.has(key)) add(key, row.expires, tiers);
+      }
     }
     for (const key of revokedReaderKeys) readers.delete(key);
-    return this.buildReaderEntries(readers);
+    return readers;
+  }
+
+  /** Build entries from active payments plus registered reader devices. */
+  private async buildEntries (nowMs = this.clock.now()): Promise<BulletinEntry[]> {
+    return this.buildReaderEntries(await this.desiredReaders(new Date(nowMs).toISOString()));
+  }
+
+  /**
+   * Stable fingerprint of the reader set the next bulletin should contain.
+   *
+   * A reader can add or remove a device without a new payment, so grant
+   * issuance alone is not enough to notice a rotation. Compare this value with
+   * the last issued fingerprint and force one bulletin when it changes.
+   */
+  private async entriesFingerprint (nowMs = this.clock.now()): Promise<string> {
+    const readers = await this.desiredReaders(new Date(nowMs).toISOString());
+    return [...readers.entries()]
+      .sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, entry]) => key + '|' + entry.expires + '|' + [...entry.tiers].sort().join(','))
+      .join('\n');
   }
 
   private commentOperation (permlink: string, metadata: Record<string, unknown>, body: string): [string, Record<string, unknown>] {
@@ -1017,8 +1047,14 @@ export class Relay {
     }];
   }
 
-  /** Build, persist and publish one bulletin when grants are pending. */
-  async issuePending (): Promise<{
+  /**
+   * Build, persist and publish one bulletin.
+   *
+   * `force` issues even when no payment is pending, which is how a reader
+   * device add/remove (rotation) reaches the next bulletin. The reader set is
+   * still rebuilt from active grants and the current device registry.
+   */
+  async issuePending ({ force = false }: { force?: boolean } = {}): Promise<{
     issued: boolean;
     seq?: number;
     permlink?: string;
@@ -1038,7 +1074,7 @@ export class Relay {
       this.logger.info('Retired expired pending grants.', { count: expired });
     }
     const pending = this.db.pendingGrants(this.config.blog);
-    if (!pending.length) return { issued: false };
+    if (!pending.length && !force) return { issued: false };
     if (!(await this.checkCertificate(true))) return { issued: false };
 
     const period = this.bundle.period;
@@ -1422,7 +1458,11 @@ export class Relay {
     const payment = await this.pollPayments();
     const giftGrants = await this.issueGiftGrants();
     if (giftGrants) this.logger.info('Gift grants ready for the next bulletin.', { count: giftGrants });
-    const issue = await this.issuePending();
+    const fingerprintKey = `entriesFingerprint:${this.config.blog}`;
+    const fingerprint = await this.entriesFingerprint(this.clock.now());
+    const forceIssue = Boolean(fingerprint) && fingerprint !== this.db.getMeta(fingerprintKey);
+    const issue = await this.issuePending({ force: forceIssue });
+    if (issue.issued) this.db.setMeta(fingerprintKey, fingerprint);
     const now = this.clock.now();
     if (now - this.lastCleanupAt >= 60 * 60 * 1000) {
       this.lastCleanupAt = now;
@@ -1531,12 +1571,12 @@ export class Relay {
       )];
       const devices = giftAccounts.length
         ? await this.registeredDevices(giftAccounts)
-        : new Map<string, string[]>();
+        : new Map<string, { keys: string[]; revoked: string[] }>();
       for (const payment of giftPayments) {
         const giftPlan = giftPlans.get(payment.txid) || plan;
         const expires = grantExpiry(payment, giftPlan);
         if (!expires) continue;
-        for (const key of devices.get(normalizeAccount(payment.giftFor)) || []) {
+        for (const key of devices.get(normalizeAccount(payment.giftFor))?.keys || []) {
           addReader(key, expires, this.planTiers(giftPlan));
         }
       }
