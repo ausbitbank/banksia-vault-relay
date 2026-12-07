@@ -150,6 +150,7 @@ export class Relay {
   private lastMetaPersist = new Map<string, number>();
   private productCache: ProductCache | null = null;
   private deviceCache = new Map<string, { expires: number; keys: string[]; revoked: string[] }>();
+  private deviceFetchFailed = false;
   private revokedCache: { expires: number; accounts: Set<string> } = { expires: 0, accounts: new Set() };
   private relayPublicKey = '';
   private ringId = '';
@@ -804,6 +805,7 @@ export class Relay {
 
   /** Cached reader device keys and revocations for active subscriber accounts. */
   private async registeredDevices (accounts: string[], { force = false } = {}): Promise<Map<string, { keys: string[]; revoked: string[] }>> {
+    this.deviceFetchFailed = false;
     const now = this.clock.now();
     if (this.deviceCache.size > 2_000) {
       for (const [account, entry] of this.deviceCache) {
@@ -823,8 +825,16 @@ export class Relay {
       try {
         accountsResult = await this.hive.getAccounts(batch);
       } catch (error) {
+        this.deviceFetchFailed = true;
         this.recordError(error);
-        for (const account of batch) out.set(account, { keys: [], revoked: [] });
+        for (const account of batch) {
+          // Keep the last known registry on a transient RPC failure. Emptying
+          // it would drop a member's second device from the next bulletin.
+          const cached = this.deviceCache.get(account);
+          out.set(account, cached
+            ? { keys: cached.keys, revoked: cached.revoked }
+            : { keys: [], revoked: [] });
+        }
         continue;
       }
       const byName = new Map<string, unknown>();
@@ -1028,6 +1038,7 @@ export class Relay {
    * the last issued fingerprint and force one bulletin when it changes.
    */
   private async entriesFingerprint (nowMs = this.clock.now()): Promise<string> {
+    this.deviceFetchFailed = false;
     const readers = await this.desiredReaders(new Date(nowMs).toISOString());
     return [...readers.entries()]
       .sort(([left], [right]) => left.localeCompare(right))
@@ -1460,7 +1471,9 @@ export class Relay {
     if (giftGrants) this.logger.info('Gift grants ready for the next bulletin.', { count: giftGrants });
     const fingerprintKey = `entriesFingerprint:${this.config.blog}`;
     const fingerprint = await this.entriesFingerprint(this.clock.now());
-    const forceIssue = Boolean(fingerprint) && fingerprint !== this.db.getMeta(fingerprintKey);
+    const forceIssue = Boolean(fingerprint) &&
+      fingerprint !== this.db.getMeta(fingerprintKey) &&
+      !this.deviceFetchFailed;
     const issue = await this.issuePending({ force: forceIssue });
     if (issue.issued) this.db.setMeta(fingerprintKey, fingerprint);
     const now = this.clock.now();

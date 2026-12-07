@@ -41,6 +41,7 @@ class MockHive {
   transactionCalls = 0;
   failBroadcastOnce = false;
   failAllBroadcasts = false;
+  failAccountsOnce = false;
   headBlock = 100;
   irreversibleBlock = 100;
   transactionBlock = 10;
@@ -54,6 +55,10 @@ class MockHive {
 
   async getAccounts (names: string[]): Promise<Record<string, unknown>[]> {
     this.accountCalls.push(names);
+    if (this.failAccountsOnce) {
+      this.failAccountsOnce = false;
+      throw new Error('account node unavailable');
+    }
     return names.map(name => this.accounts.get(name)).filter(Boolean) as Record<string, unknown>[];
   }
 
@@ -905,6 +910,32 @@ describe('mocked Hive integration', () => {
     const thirdManifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
     expect(thirdManifest.entries).toHaveLength(1);
     expect(thirdManifest.entries[0].rkt).toBe(await readerKeyThumbprint(extra.publicKey));
+  });
+
+  it('keeps the last known devices when an account lookup fails', async () => {
+    const { relay, hive, reader } = await setup();
+    await relay.cycle();
+    const extra = await makeReaderKeyPair();
+    hive.accounts.set('bob', {
+      name: 'bob',
+      posting_json_metadata: JSON.stringify({
+        'banksia.io': { reader: { v: 1, devices: { [BLOG]: [reader.publicKey, extra.publicKey] } } }
+      })
+    });
+    const cache = (relay as unknown as {
+      deviceCache: Map<string, { expires: number; keys: string[]; revoked: string[] }>
+    }).deviceCache;
+    cache.set('bob', { expires: 0, keys: [reader.publicKey], revoked: [] });
+    hive.failAccountsOnce = true;
+
+    const failed = await relay.cycle();
+    expect(failed.issue.issued).toBe(false);
+
+    cache.set('bob', { expires: 0, keys: [reader.publicKey], revoked: [] });
+    const retried = await relay.cycle();
+    expect(retried.issue.issued).toBe(true);
+    const manifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(manifest.entries).toHaveLength(2);
   });
 
   it('publishes a signed manifest with parts when the entry list is large', async () => {
