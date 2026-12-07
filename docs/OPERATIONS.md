@@ -195,7 +195,10 @@ comment limit. A 512-shard manifest with a long archive keyring stays around
 Registered reader devices are read in batches from
 `posting_json_metadata["banksia.io"].reader.devices["<blog>"]` for active
 subscriber accounts and cached for five minutes. A payment's memo reader key is
-always included even when no registry entry exists.
+always included even when no registry entry exists. Keys in
+`banksia.io.reader.revoked["<blog>"]` are excluded even if they are the payment
+memo key; rotation relies on that to retire the old device. A changed device
+list forces one bulletin even when no payment is pending.
 
 ## Creator revocation list
 

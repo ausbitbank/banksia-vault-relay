@@ -184,7 +184,9 @@ operator-triggered pass.
    recurrence and txid uniqueness.
 6. Persist the grant (`txid` primary key) before any chain write.
 7. Include reader device keys registered under each active subscriber account,
-   so a member's other authorized devices keep access.
+   so a member's other authorized devices keep access. Revoked keys are excluded
+   even when they are the payment memo key, and a device-list change forces one
+   bulletin without waiting for a new payment.
 8. Build a signed manifest and comments, persist the outbox atomically, then
    broadcast parts/shards before the manifest. A crash is reconciled with the
    same deterministic permlinks.

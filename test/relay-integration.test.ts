@@ -7,6 +7,7 @@ import {
   openRelayBundle,
   parseRelayCertificate,
   pollDelayMs,
+  readerKeyThumbprint,
   Relay,
   relayCertificateFromAccount,
   RelayDatabase,
@@ -864,6 +865,46 @@ describe('mocked Hive integration', () => {
     expect(manifest.entries).toHaveLength(2);
     const rkts = await Promise.all([reader.publicKey, extra.publicKey].map(key => import('../src/index.js').then(m => m.readerKeyThumbprint(key))));
     expect(manifest.entries.map((entry: { rkt: string }) => entry.rkt).sort()).toEqual(rkts.sort());
+  });
+
+  it('reissues for a device rotation and drops a revoked payment key', async () => {
+    const { relay, hive, reader } = await setup();
+    const first = await relay.cycle();
+    expect(first.issue.issued).toBe(true);
+
+    const extra = await makeReaderKeyPair();
+    hive.accounts.set('bob', {
+      name: 'bob',
+      posting_json_metadata: JSON.stringify({
+        'banksia.io': { reader: { v: 1, devices: { [BLOG]: [reader.publicKey, extra.publicKey] } } }
+      })
+    });
+    (relay as unknown as { deviceCache: Map<string, unknown> }).deviceCache.clear();
+
+    const second = await relay.cycle();
+    expect(second.issue.issued).toBe(true);
+    const secondManifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(secondManifest.entries).toHaveLength(2);
+
+    hive.accounts.set('bob', {
+      name: 'bob',
+      posting_json_metadata: JSON.stringify({
+        'banksia.io': {
+          reader: {
+            v: 1,
+            devices: { [BLOG]: [extra.publicKey] },
+            revoked: { [BLOG]: [reader.publicKey] }
+          }
+        }
+      })
+    });
+    (relay as unknown as { deviceCache: Map<string, unknown> }).deviceCache.clear();
+
+    const third = await relay.cycle();
+    expect(third.issue.issued).toBe(true);
+    const thirdManifest = JSON.parse(String(hive.broadcasts[hive.broadcasts.length - 1]!.ops[0]![1].json_metadata)).banksia_vault_bulletin;
+    expect(thirdManifest.entries).toHaveLength(1);
+    expect(thirdManifest.entries[0].rkt).toBe(await readerKeyThumbprint(extra.publicKey));
   });
 
   it('publishes a signed manifest with parts when the entry list is large', async () => {
