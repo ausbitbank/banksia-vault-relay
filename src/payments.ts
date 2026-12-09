@@ -86,6 +86,21 @@ function hasSubscription (value: unknown): boolean {
   return value === 1 || value === true || String(value) === '1';
 }
 
+// The app's product parser trims and lowercases these ids before validating
+// them. Mirror that so a product the app displays cannot resolve to a different
+// (or default) plan/container on the relay.
+function cleanPlan (value: unknown, fallback = 'member'): string {
+  if (typeof value !== 'string') return fallback;
+  const plan = value.trim().toLowerCase();
+  return PLAN_RE.test(plan) ? plan : fallback;
+}
+
+function cleanPermlink (value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const slug = value.trim().toLowerCase();
+  return PERMLINK_RE.test(slug) ? slug : fallback;
+}
+
 function productTags (value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const tags: string[] = [];
@@ -154,7 +169,8 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
   if (!hasSubscription(metadata.subscription)) return { ok: false, reason: 'product-not-subscription' };
   // The relay only issues for an active product. The app may still display a
   // paused/sold-out product (status 2/3) but the subscribe flow requires 1.
-  const status = Number(metadata.status);
+  // HOM defaults an absent status to available, and the app parser does too.
+  const status = metadata.status === undefined ? 1 : Number(metadata.status);
   if (status !== 1) return { ok: false, reason: 'product-inactive' };
   const recurrence = Number(metadata.subscription_recurrence);
   if (!Number.isInteger(recurrence) || recurrence < 24 || recurrence > 8760) {
@@ -172,13 +188,10 @@ export function parseProductPost (post: unknown, expected?: { author?: string; p
   const vaultMarked = isPlainObject(rawExtension) ||
     productTags(metadata.tags).some(tag => tag === 'membership' || tag === 'vault');
   if (!vaultMarked) return { ok: false, reason: 'product-vault' };
-  const plan = typeof extension.plan === 'string' && PLAN_RE.test(extension.plan) ? extension.plan : 'member';
-  const rawTier = typeof extension.tier === 'string' ? extension.tier.trim() : '';
-  const tier = PLAN_RE.test(rawTier) ? rawTier : plan;
+  const plan = cleanPlan(extension.plan);
+  const tier = cleanPlan(extension.tier, plan);
   const inherits = tierInherits(extension.inherits, tier);
-  const container = typeof extension.container === 'string' && PERMLINK_RE.test(extension.container)
-    ? extension.container
-    : 'banksia-vault';
+  const container = cleanPermlink(extension.container, 'banksia-vault');
   const archive = extension.archive === 'current' ? 'current' : 'all';
   const executions = Number.isInteger(extension.executions) && Number(extension.executions) >= 2 && Number(extension.executions) <= 120
     ? Number(extension.executions)

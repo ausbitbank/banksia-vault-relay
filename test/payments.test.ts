@@ -64,6 +64,38 @@ describe('product plan derivation', () => {
     expect(parseProductPost(normalised).ok).toBe(true);
   });
 
+  it('normalises product plan, tier and container ids like the app', () => {
+    const base = JSON.parse(String(productPost().json_metadata));
+    const normalized = productPost({
+      json_metadata: JSON.stringify({
+        ...base,
+        banksia_vault_product: {
+          ...base.banksia_vault_product,
+          plan: ' Patron ',
+          tier: ' Gold ',
+          container: ' Membership-Vault '
+        }
+      })
+    });
+    const parsed = parseProductPost(normalized);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.plan).toMatchObject({
+        plan: 'patron',
+        tier: 'gold',
+        container: 'membership-vault'
+      });
+    }
+  });
+
+  it('defaults an omitted product status to active like the app', () => {
+    const base = JSON.parse(String(productPost().json_metadata));
+    delete base.status;
+    const parsed = parseProductPost(productPost({ json_metadata: JSON.stringify(base) }));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(parsed.plan.status).toBe(1);
+  });
+
   it('reads inherited lower tiers from the product extension', () => {
     const base = JSON.parse(String(productPost().json_metadata));
     const tiered = productPost({

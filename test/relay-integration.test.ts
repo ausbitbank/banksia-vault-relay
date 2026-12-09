@@ -273,6 +273,34 @@ describe('mocked Hive integration', () => {
     expect(await openKeyring(bulletin.keyring, ringKey, { blog: BLOG, period })).toEqual(plaintext.keyring);
   });
 
+  it('uses the weekly product recurrence for a one-time payment expiry', async () => {
+    const { relay, hive, config, reader } = await setup();
+    config.products.push(`${BLOG}/weekly`);
+    const weekly = productPost({ permlink: 'weekly' });
+    const metadata = JSON.parse(String(weekly.json_metadata)) as Record<string, unknown>;
+    metadata.subscription_recurrence = 168;
+    weekly.json_metadata = JSON.stringify(metadata);
+    hive.posts.set(`${BLOG}/weekly`, weekly);
+    const paid = new Date(Date.now() - 2 * 86_400_000).toISOString();
+    hive.history = [paymentRow({
+      readerKey: reader.publicKey,
+      txid: '7'.repeat(40),
+      product: `${BLOG}/weekly`,
+      timestamp: paid
+    })];
+
+    const result = await relay.cycle();
+    expect(result.payment.inserted).toBe(1);
+    expect(result.issue.issued).toBe(true);
+
+    const comment = hive.broadcasts[0]!.ops[0]![1];
+    const bulletin = JSON.parse(String(comment.json_metadata)).banksia_vault_bulletin;
+    expect(bulletin.entries).toHaveLength(1);
+    expect(bulletin.entries[0].expires).toBe(
+      new Date(Date.parse(paid) + (168 + 24) * 3_600_000).toISOString()
+    );
+  });
+
   it('issues a named-tier grant from the bundle tier key set', async () => {
     const { relay, hive, fixture, reader, plaintext } = await setup({ tier: 'patron' });
     const result = await relay.cycle();
