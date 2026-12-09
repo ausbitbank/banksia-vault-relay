@@ -37,9 +37,11 @@ relay posting public key.
 
 ## 2. Subscribe with the test reader
 
-Use Banksia's subscribe flow on the test product. Prefer **one month / one-time
-`transfer`** first because it has a deterministic 31-day expiry and no pair
-matching. Then repeat with a recurrent transfer for the cancel step.
+Use Banksia's subscribe flow on the test product. Prefer a one-time `transfer`
+first because it has no pair matching. The grant expiry follows the product's
+`subscription_recurrence` plus 24 hours of grace; the legacy 31-day fallback
+applies only to a payment with no recurrence. Then repeat with a recurrent
+transfer for the cancel step.
 
 Copy from the payment confirmation:
 
@@ -110,6 +112,9 @@ Access must continue until the signed grant `expires` and then show:
 > Your membership ended. Renew to keep reading.
 
 A new bulletin should omit the expired entry when a later grant is issued.
+
+Grants issued before the recurrence fix may still carry the old 31-day expiry.
+Reissue them through the normal grant path; do not hand-edit a bulletin.
 
 ## 7. Relay-offline fallback
 
